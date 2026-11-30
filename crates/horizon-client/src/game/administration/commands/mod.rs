@@ -4180,6 +4180,8 @@ mod clone_writes_tests;
 #[cfg(test)]
 mod air_filter_tests;
 #[cfg(test)]
+mod enchant_player_tests;
+#[cfg(test)]
 mod teleport_pitch_tests {
     #[test]
     #[ignore = "daily"]
