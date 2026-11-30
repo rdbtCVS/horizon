@@ -4,10 +4,13 @@ packets report (`java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar
 
 Packet ids are protocol facts (the order packets are registered in each
 connection state); the report is the authoritative source for them.
+
+`--check` exits 1 when the committed file differs from what the report says.
 """
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 try:
@@ -31,6 +34,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, default=ROOT / ".local/datagen/out/reports/packets.json")
     parser.add_argument("--out", type=Path, default=ROOT / "crates/horizon-protocol/src/ids.rs")
+    parser.add_argument("--check", action="store_true", help="exit 1 if --out differs instead of writing it")
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
     info = lab.version_info()
@@ -72,8 +76,15 @@ def main():
     lines.append("    };")
     lines.append("    usize::try_from(id).ok().and_then(|i| names.get(i)).copied()")
     lines.append("}")
-    args.out.write_text("\n".join(lines) + "\n")
+    rendered = "\n".join(lines) + "\n"
+    if args.check:
+        if not args.out.exists() or args.out.read_text() != rendered:
+            print(f"{args.out} does not match {args.report}; run tools/generate_packet_ids.py", file=sys.stderr)
+            return 1
+        return 0
+    args.out.write_text(rendered)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
