@@ -624,7 +624,9 @@ fails when:
   the catalog and its own new hook-notes sections; existing guest dispatch must match after accounting for the new
   hook and generated helper numbering. A new host call may add its own guest forwarder: a wasm guest links a call
   by its name and signature hash, so the import positions after it may move, as may the record numbers of the types
-  after one it brings in, as long as they keep their order. Every other forwarder stays as it was.
+  after one it brings in, as long as they keep their order. A handler trait (a mod's object the game calls back,
+  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms; an existing
+  handler's stay as they were. Every other forwarder stays as it was.
 
 An additive API change may correct existing generated prose if `tools/mod_api_hook_notes_updates.txt` names the
 exact revision: `OLD_SHA256 NEW_SHA256 #ISSUE ## Heading`. Hash each section's UTF-8 text as returned by the
