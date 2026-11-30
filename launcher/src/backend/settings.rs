@@ -420,8 +420,9 @@ impl Settings {
         let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
         let json =
             serde_json::to_vec_pretty(self).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Owner only: it can hold a proxy's user name and password.
         let written = fs::create_dir_all(&dir)
-            .and_then(|()| fs::write(&tmp, json))
+            .and_then(|()| crate::file_safety::write_owner_only(&tmp, &json))
             .and_then(|()| fs::rename(&tmp, &path));
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
