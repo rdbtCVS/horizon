@@ -801,14 +801,17 @@ impl Behaviours {
         ticks: &mut Ticks,
         pos: BlockPos,
         power: i32,
+        active_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
-        let active_ticks = if self.block(state) == self.named.calibrated_sculk_sensor {
-            CALIBRATED_ACTIVE_TICKS
-        } else {
-            SENSOR_ACTIVE_TICKS
-        };
+        let active_ticks = active_ticks.unwrap_or_else(|| {
+            if self.block(state) == self.named.calibrated_sculk_sensor {
+                CALIBRATED_ACTIVE_TICKS
+            } else {
+                SENSOR_ACTIVE_TICKS
+            }
+        });
         sim.sculk_sensor_activate(pos, state, power, active_ticks);
     }
     /// The click sound after an activation.
@@ -840,6 +843,7 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        bloom_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
@@ -849,7 +853,7 @@ impl Behaviours {
         let next = self.table.set_bool(state, self.props.bloom, true);
         sim.set_block_and_update(pos, next);
         let block = self.block(state);
-        sim.schedule_tick(pos, block, PULSE_TICKS);
+        sim.schedule_tick(pos, block, bloom_ticks.unwrap_or(PULSE_TICKS));
     }
     /// `SculkShriekerBlockEntity.shriek`'s block half: `shrieking` for 90 ticks.
     pub fn sculk_shrieker_shriek<L: LevelAccess + ?Sized>(
@@ -857,6 +861,7 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        shriek_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
@@ -866,7 +871,7 @@ impl Behaviours {
         let next = self.table.set_bool(state, self.props.shrieking, true);
         sim.set_block(pos, next, 2);
         let block = self.block(state);
-        sim.schedule_tick(pos, block, SHRIEKING_TICKS);
+        sim.schedule_tick(pos, block, shriek_ticks.unwrap_or(SHRIEKING_TICKS));
         sim.level_event(3007, pos, 0);
     }
     /// `SculkSpreader.updateCursors` for a catalyst at `origin`.
