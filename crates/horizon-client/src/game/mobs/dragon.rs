@@ -545,7 +545,7 @@ pub(super) struct FightPlayer {
     pub(super) bounds: Aabb,
     pub(super) alive: bool,
     creative: bool,
-    spectator: bool,
+    pub(super) spectator: bool,
 }
 impl FightPlayer {
     /// `Player.canBeSeenAsEnemy`: alive, neither creative nor spectator.
