@@ -3596,6 +3596,58 @@ fn a_view_centre_moves_the_chunk_tracking_but_not_the_player() {
     assert_eq!(centres(&rx), vec![own]);
 }
 
+/// A display score reaches only the viewer's client: the objective comes once per slot, then one
+/// score packet; a removal is a reset. Uuid 1 is Bob, uuid 2 is Alice.
+#[test]
+fn a_display_score_reaches_that_viewer_only() {
+    let (mut hub, bob) = hub_with_a_guest();
+    let alice = add_alice(&mut hub);
+    sent(&alice);
+    sent(&bob);
+    assert!(hub.set_display_score(2, 0, 1, Some(5)));
+    let got = sent(&alice);
+    assert!(
+        matches!(&got[0], play::Clientbound::SetObjective(o) if o.method == 0 && o.name == "horizon_slot_0")
+    );
+    assert!(
+        matches!(&got[1], play::Clientbound::SetDisplayObjective(d) if d.slot == 0 && d.objective == "horizon_slot_0")
+    );
+    assert!(
+        matches!(&got[2], play::Clientbound::SetScore(s) if s.score == 5 && s.objective == "horizon_slot_0")
+    );
+    assert_eq!(got.len(), 3);
+    assert!(sent(&bob).is_empty(), "the target's own client is not told");
+    // The objective is made once per slot: the next number is one packet.
+    assert!(hub.set_display_score(2, 0, 1, Some(6)));
+    assert_eq!(sent(&alice).len(), 1);
+    assert!(hub.set_display_score(2, 0, 1, None));
+    assert!(
+        matches!(&sent(&alice)[0], play::Clientbound::ResetScore(r) if r.objective.as_deref() == Some("horizon_slot_0"))
+    );
+    // Only the Tab list and below-name slots; a player who is not on is refused.
+    assert!(!hub.set_display_score(2, 1, 1, Some(1)));
+    assert!(!hub.set_display_score(2, 0, 7, Some(1)));
+}
+
+/// The objective cache ends with the viewer's connection: after a reconnect the fresh client is
+/// sent its objective again, not a bare score it would drop.
+#[test]
+fn a_reconnected_viewer_gets_its_display_objective_again() {
+    let (mut hub, _bob) = hub_with_a_guest();
+    let alice = add_alice(&mut hub);
+    sent(&alice);
+    assert!(hub.set_display_score(2, 0, 1, Some(5)));
+    assert_eq!(sent(&alice).len(), 3);
+    let i = hub.guests.iter().position(|g| g.uuid == 2).unwrap();
+    let _ = hub.remove_guest(i, "bye");
+    let alice = add_alice(&mut hub);
+    sent(&alice);
+    assert!(hub.set_display_score(2, 0, 1, Some(6)));
+    let got = sent(&alice);
+    assert!(matches!(&got[0], play::Clientbound::SetObjective(_)));
+    assert_eq!(got.len(), 3);
+}
+
 /// `ServerGamePacketListenerImpl.handleMovePlayer` while a teleport awaits its accept
 /// (`updateAwaitingTeleport`): the move's position is ignored but its turn is not,
 /// `absSnapRotationTo(Mth.wrapDegrees(yRot), Mth.wrapDegrees(xRot))` (`Entity` clamps the pitch
