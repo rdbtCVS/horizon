@@ -893,8 +893,41 @@ pub fn setup(
         return vanilla_setup(m, s, p, w_anims);
     };
     let rest = BODY_PARTS.map(|b| p.has(b).then(|| *p.get(b)));
+    let more: Vec<Option<[f32; 9]>> = over
+        .more_parts()
+        .iter()
+        .map(|n| p.has(n).then(|| *p.get(n)))
+        .collect();
     vanilla_setup(m, s, p, w_anims);
     body_pose(&**over, s.age, rest, p);
+    if !more.is_empty() {
+        more_pose(&**over, s.age, &more, p);
+    }
+}
+
+/// Poses the pose's [`BodyPose::more_parts`] that `rest` holds (those the model has; at rest), as
+/// [`body_pose`] does the six.
+fn more_pose(over: &dyn BodyPose, age: f32, rest: &[Option<[f32; 9]>], p: &mut Poses) {
+    const IDENTITY: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let names = over.more_parts();
+    let at_rest: Vec<[f32; 9]> = rest.iter().map(|r| r.unwrap_or(IDENTITY)).collect();
+    // Read without `get`, which marks the poses changed: `over` may pose nothing.
+    let mut poses: Vec<[f32; 9]> = names
+        .iter()
+        .zip(rest)
+        .map(|(n, r)| {
+            r.and_then(|_| p.map.get(&key(n)).copied())
+                .unwrap_or(IDENTITY)
+        })
+        .collect();
+    if names.len() != rest.len() || !over.pose_more(age, &at_rest, &mut poses) {
+        return;
+    }
+    for ((name, r), pose) in names.iter().zip(rest).zip(poses) {
+        if r.is_some() {
+            *p.get(name) = pose;
+        }
+    }
 }
 
 /// Poses the parts `rest` names (those the model has; at rest) as `over` has them at `age`.
@@ -1215,6 +1248,55 @@ mod body_pose_tests {
         body_pose(&raise, 30.0, at_rest, &mut p);
         assert_eq!(p.version(), version);
         assert_eq!(p.get("right_arm")[5], 1.5);
+    }
+}
+
+#[cfg(test)]
+mod more_pose_tests {
+    use super::*;
+
+    /// Turns a tail and an animal's leg, which are not among the six humanoid parts.
+    #[derive(Debug)]
+    struct Wag(Vec<String>);
+    impl BodyPose for Wag {
+        fn pose(&self, _age: f32, _at_rest: &[[f32; 9]; 6], _poses: &mut [[f32; 9]; 6]) -> bool {
+            false
+        }
+        fn more_parts(&self) -> &[String] {
+            &self.0
+        }
+        fn pose_more(&self, _age: f32, at_rest: &[[f32; 9]], poses: &mut [[f32; 9]]) -> bool {
+            for (pose, rest) in poses.iter_mut().zip(at_rest) {
+                pose[3] = rest[3] + 0.5;
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn a_body_pose_poses_parts_of_any_name_the_model_has() {
+        let rest = |x: f32| [x, 0.0, 0.0, 0.25, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut p = Poses {
+            map: [("tail", rest(1.0)), ("right_hind_leg", rest(-3.0))]
+                .into_iter()
+                .map(|(n, pose)| (key(n), pose))
+                .collect(),
+            dummy: [0.0; 9],
+            skipped: Default::default(),
+            hidden: Default::default(),
+            version: 0,
+        };
+        let wag = Wag(vec!["tail".into(), "right_hind_leg".into(), "wing".into()]);
+        let more: Vec<_> = wag
+            .more_parts()
+            .iter()
+            .map(|n| p.has(n).then(|| *p.get(n)))
+            .collect();
+        more_pose(&wag, 1.0, &more, &mut p);
+        assert_eq!(p.get("tail")[3], 0.75);
+        assert_eq!(p.get("right_hind_leg")[3], 0.75);
+        // A part the model lacks is not added.
+        assert_eq!(p.map.len(), 2);
     }
 }
 

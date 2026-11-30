@@ -23,6 +23,19 @@ pub trait BodyPose: std::any::Any + std::fmt::Debug + Send + Sync {
     /// the model lacks holds the identity in both and is not written back. False when it poses
     /// nothing at `age` (`poses` is then ignored).
     fn pose(&self, age: f32, at_rest: &[[f32; 9]; 6], poses: &mut [[f32; 9]; 6]) -> bool;
+    /// More parts it poses, by any name of the model (an animal's legs, a tail), beside the
+    /// [`BODY_PARTS`]. None by default.
+    fn more_parts(&self) -> &[String] {
+        &[]
+    }
+    /// Poses the [`BodyPose::more_parts`] at `age`, in their order, as [`BodyPose::pose`] poses
+    /// the six: one entry for each name in `at_rest` and `poses`; a part the model lacks holds the
+    /// identity in both and is not written back. Called after [`BodyPose::pose`]. False when it
+    /// poses nothing at `age`.
+    fn pose_more(&self, age: f32, at_rest: &[[f32; 9]], poses: &mut [[f32; 9]]) -> bool {
+        let _ = (age, at_rest, poses);
+        false
+    }
 }
 
 /// What a player model is.
