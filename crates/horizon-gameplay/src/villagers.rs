@@ -3,11 +3,15 @@
 //! babies, calling iron golems and the prices they ask.
 use crate::{item_areas::ItemAreas, mob_level::MobLevel, villager_level::VillagerLevel};
 use horizon_client::{
+    entities::ItemEntity,
     gossip::{self, GossipType},
     items::{ItemStack, Items},
     mobs::{Mob, Species, spawning, villager, villager_brain},
 };
-use horizon_core::{geometry::Vec3, position::BlockPos};
+use horizon_core::{
+    geometry::{Aabb, Vec3},
+    position::BlockPos,
+};
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
@@ -313,8 +317,22 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
     }
 }
 
+/// `Mob.getPickupReach` (`ITEM_PICKUP_REACH`): how far past its box a mob
+/// reaches for items.
+const PICKUP_REACH: Vec3 = Vec3::new(1.0, 0.0, 1.0);
+
+/// Whether `Mob.aiStep`'s looting finds `item` beside a mob whose box is
+/// `bounds`: `getEntitiesOfClass` keeps the items whose own box meets that
+/// box grown by [`PICKUP_REACH`] (`AABB.intersects`: one that only touches
+/// it stays out).
+fn in_pickup_reach(bounds: Aabb, item: &ItemEntity) -> bool {
+    bounds.inflate(PICKUP_REACH).intersects(item.bounds())
+}
+
 /// `Mob.aiStep` item pickup for villagers (`InventoryCarrier`): food,
-/// seeds and what their profession wants, from within a block.
+/// seeds and what their profession wants, from within a block, by a villager
+/// that `canPickUpLoot` (a command or its data may have turned it off). Each
+/// pickup credits the item's thrower (`LivingEntity.onItemPickup`).
 pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
     let griefing = l.mob_griefing();
     if l.dropped().is_empty() || (!griefing && !l.grief_hooked()) {
@@ -326,21 +344,26 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
     // first: a server's villagers and dropped items each run into the
     // hundreds or thousands.
     let mut near_items = ItemAreas::default();
-    for i in 0..l.mobs().len() {
+    // A cursor, not a range: a pickup's reward function (below) may remove
+    // mobs, and the walk goes on after its villager wherever it now is.
+    let mut next = 0;
+    while next < l.mobs().len() {
+        let mut i = next;
+        next += 1;
         let p = l.parts();
         let m = &p.mobs[i];
-        if m.species() != Species::Villager || !m.alive() || !p.ticked.contains(&m.id) {
+        if m.species() != Species::Villager
+            || !m.can_pick_up_loot()
+            || !m.alive()
+            || !p.ticked.contains(&m.id)
+        {
             continue;
         }
-        let (id, pos, half) = (m.id, m.position, f64::from(m.width()) / 2.0 + 1.0);
-        let top = f64::from(m.height());
+        let (id, bounds) = (m.id, m.bounds());
         if !l.entity_grief(id, griefing) {
             continue;
         }
-        let reach = horizon_core::geometry::Aabb::new(
-            Vec3::new(pos.x - half, pos.y - 0.25, pos.z - half),
-            Vec3::new(pos.x + half, pos.y + top, pos.z + half),
-        );
+        let reach = bounds.inflate(PICKUP_REACH);
         let next_entity = l.parts().next_entity;
         let mut scan = near_items.scan(l.dropped(), next_entity, reach);
         if scan.is_empty() {
@@ -354,11 +377,7 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             let Some(e) = l.dropped().get(j) else {
                 break;
             };
-            let near = (e.position.x - pos.x).abs() <= half
-                && (e.position.z - pos.z).abs() <= half
-                && e.position.y >= pos.y - 0.25
-                && e.position.y <= pos.y + top;
-            if !near || e.pickup_delay > 0 {
+            if e.pickup_delay > 0 || !in_pickup_reach(bounds, e) {
                 j += 1;
                 continue;
             }
@@ -377,9 +396,40 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
                 continue;
             }
             let before = l.dropped()[j].clone();
+            let (count, next_entity) = (l.dropped().len(), l.parts().next_entity);
+            // `InventoryCarrier.pickUpItem`'s `onItemPickup` comes before the
+            // stack goes in: the advancement of whoever threw it. Its reward
+            // function may move or remove mobs and items, so the villager and
+            // the item are found again by id; a villager gone from the level
+            // takes nothing more.
+            l.on_item_pickup(i, &before);
+            if l.mobs().get(i).is_none_or(|m| m.id != id) {
+                let Some(at) = l.villager_index(id) else {
+                    // Gone: the mob after it may have moved into its place.
+                    next = i;
+                    break;
+                };
+                i = at;
+                next = at + 1;
+            }
             let rest = villager::ext_mut(&mut l.parts().mobs[i]).add_item(stack, max);
+            if l.dropped().get(j).is_none_or(|e| e.id != before.id)
+                || l.dropped().len() != count
+                || l.parts().next_entity != next_entity
+            {
+                // The list changed under the walk (an item removed, added or
+                // replaced): its cells are built again, and it goes on from
+                // the item, or from the start when the item is gone (`take`
+                // and `discard` pass over a removed one).
+                let next_entity = l.parts().next_entity;
+                scan = near_items.scan(l.dropped(), next_entity, reach);
+                let Some(k) = l.dropped().iter().position(|e| e.id == before.id) else {
+                    j = 0;
+                    continue;
+                };
+                j = k;
+            }
             if rest.as_ref().is_none_or(|r| r.count < before.stack.count) {
-                let id = l.mobs()[i].id;
                 l.take(id, before);
             }
             match rest {
@@ -521,10 +571,47 @@ fn init_bred_child(child: &mut Mob, variant: u8, bed: [i32; 3]) {
 }
 
 #[cfg(test)]
+mod pickup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item_areas::tests::item_at;
     use horizon_client::mobs::{Anim, Brain, MobType, Part};
     use std::sync::Arc;
+
+    /// `Mob.aiStep`'s looting meets each item's own box, 0.25 wide and tall,
+    /// not its point. Beside a villager (0.6 by 1.95, its box made as
+    /// `EntityDimensions.makeBoundingBox` makes it) at (0.5, 64, 0.5), an item
+    /// 1.4 blocks out is past the reach by its point and inside it by its box;
+    /// an item whose box only touches the reach, at its side, under its feet
+    /// or over its head, stays where it is (`AABB.intersects` is strict).
+    #[test]
+    fn a_villager_reaches_for_an_items_box_not_its_point() {
+        let half = f64::from(0.6f32) / 2.0;
+        let height = f64::from(1.95f32);
+        let villager = Aabb::new(
+            Vec3::new(0.5 - half, 64.0, 0.5 - half),
+            Vec3::new(0.5 + half, 64.0 + height, 0.5 + half),
+        );
+        let side = 0.5 + half + 1.0 + ItemEntity::WIDTH / 2.0;
+        let cases = [
+            ((1.9, 64.0, 0.5), true),
+            ((0.5, 64.0, -0.9), true),
+            ((0.5, 63.8, 0.5), true),
+            ((side, 64.0, 0.5), false),
+            ((0.5, 63.75, 0.5), false),
+            ((0.5, 64.0 + height, 0.5), false),
+        ];
+        for ((x, y, z), picked) in cases {
+            let item = item_at(x, y, z);
+            assert_eq!(
+                in_pickup_reach(villager, &item),
+                picked,
+                "item at {x} {y} {z}"
+            );
+        }
+    }
 
     #[test]
     fn bred_villager_child_is_finalized() {
