@@ -8206,8 +8206,8 @@ impl Game<'_> {
                     packed,
                     out,
                 );
-            // Other players on a server: PlayerRenderer's HumanoidArmorLayer.
-            let armor = if is_player {
+            // Other players on a server and mannequins: AvatarRenderer's HumanoidArmorLayer.
+            let armor = if horizon_client::mobs::render::avatar(mob) {
                 self.worn_armor_layers(mob)
             } else {
                 Vec::new()
