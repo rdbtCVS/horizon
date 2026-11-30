@@ -641,6 +641,7 @@ horizon-client game::fangs::tests::taken_fangs_tick_keeps_survivors_before_both_
 horizon-client game::fence_leash_force_tests::a_fence_leash_pulls_a_pig_as_vanilla_does lib daily resources
 horizon-client game::fertile_part_tests::a_farmland_part_answers_fertility_and_hydration lib daily resources
 horizon-client game::finalize_spawn::tests::finalize_plain_draws_the_level_random_in_vanilla_order lib daily resources
+horizon-client game::finalize_spawn::tests::a_provisional_id_never_stays_in_the_spawn_reasons lib daily resources
 horizon-client game::finalize_spawn::tests::finalize_with_without_listeners_finalizes_like_finalize_plain lib daily resources
 horizon-client game::finalize_spawn::tests::halloween_pumpkins_only_undead_on_halloween lib daily resources
 horizon-client game::finalize_spawn::tests::runtime_spawns_run_the_mob_finalize_spawn lib daily resources
@@ -664,6 +665,7 @@ horizon-client game::fishing::fishing_catch_tests::fishing_catch_empty_keeps_dam
 horizon-client game::fishing::fishing_catch_tests::fishing_catch_invalid_drops_keep_the_earlier_listeners_outputs lib daily child-process
 horizon-client game::fishing::fishing_catch_tests::fishing_catch_noop_listener_preserves_randomness lib daily resources
 horizon-client game::fishing::fishing_catch_tests::fishing_catch_replaces_rolled_stack lib daily resources
+horizon-client game::fishing::fishing_catch_tests::player_fish_reports_the_hooked_entity_on_a_reel_in lib daily resources
 horizon-client game::fishing::incoming_block_hit_tests::a_bobber_powers_a_target_block_and_counts_the_hit lib daily resources
 horizon-client game::fishing::incoming_block_hit_tests::a_bobber_rings_a_floor_bell_on_its_side lib daily resources
 horizon-client game::focused_text_field::tests::a_mod_edits_the_focused_box_before_each_character lib daily resources
@@ -1511,6 +1513,7 @@ horizon-client game::native_hooks::death_source_tests::later_cancelled_player_re
 horizon-client game::native_hooks::death_source_tests::player_bow_death_retains_the_incoming_source_and_full_weapon lib daily resources
 horizon-client game::native_hooks::death_source_tests::skeleton_arrow_death_credits_the_skeleton_not_the_player lib daily resources
 horizon-client game::native_hooks::death_source_tests::zombie_ai_melee_armor_hurt_retains_the_real_source lib daily resources
+horizon-client game::native_hooks::detail_hook_tests::the_cancel_of_the_join_reason_hook_comes_back lib daily resources
 horizon-client game::native_hooks::enchanted_block_loot::tests::a_listener_sets_the_level_a_block_table_reads lib daily resources
 horizon-client game::native_hooks::entity_damaged_detail_tests::tests::a_hit_on_an_armor_stand_names_its_type lib daily resources
 horizon-client game::native_hooks::entity_inside::entity_inside_tests::landing_writes_apply_at_the_batch_end lib daily resources
