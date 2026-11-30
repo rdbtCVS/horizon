@@ -1724,8 +1724,10 @@ horizon-client game::native_level_refs::tests::mod_tickets_save_apart_from_vanil
 horizon-client game::native_level_refs::tests::natural_spawning_tickets_and_plain_ones_save_and_load_apart lib daily resources
 horizon-client game::native_level_refs::tests::respawn_data_maps_and_ticks_write_through_the_handle_and_refuse_others lib daily resources
 horizon-client game::native_level_refs::tests::review_climate_literals lib daily resources
+horizon-client game::native_level_refs::tests::section_reads_index_blocks_in_vanillas_order_and_refuse_unloaded_ones lib daily resources
 horizon-client game::native_level_refs::tests::shared_level_signal_dispatches_and_clamps_part_output lib daily resources
 horizon-client game::native_level_refs::tests::shared_level_signal_reads_live_comparator_and_refuses_other_levels lib daily resources
+horizon-client game::native_level_refs::tests::stand_check_needs_a_full_floor_and_two_clear_cells lib daily resources
 horizon-client game::native_level_refs::tests::the_sky_from_below_water_stops_at_kelp_and_not_at_a_bubble_column lib daily resources
 horizon-client game::native_level_refs::tests::validation_drops_a_removed_ticket_and_leaves_the_rest lib daily resources
 horizon-client game::native_level_refs::tests::validation_runs_when_a_parked_level_opens_and_not_without_a_listener lib daily resources

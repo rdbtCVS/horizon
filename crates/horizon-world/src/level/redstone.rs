@@ -687,6 +687,23 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) {
         let b = self.b;
         let signal = self.plate_signal_strength(pos, state);
+        // A mod may keep the plate as it was: no signal, neighbour update, sound or event.
+        if signal != old_signal
+            && !self
+                .level
+                .allow_plate_signal(pos, state, old_signal, signal)
+        {
+            // The retained signal still needs its next check, or the plate stays powered.
+            if old_signal > 0 {
+                let delay = if b.instance_of(state, Class::WeightedPressurePlate) {
+                    10
+                } else {
+                    20
+                };
+                self.schedule_tick(pos, b.block(state), delay);
+            }
+            return;
+        }
         let was = old_signal > 0;
         let is = signal > 0;
         let block = b.block(state);
