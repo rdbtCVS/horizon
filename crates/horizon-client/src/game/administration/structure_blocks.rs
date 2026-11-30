@@ -597,11 +597,14 @@ impl Game<'_> {
         ) else {
             return;
         };
+        let mut size_limit_override = None;
+        self.native_structure_block_size_limit(48, &mut size_limit_override);
+        let size_limit = size_limit_override.unwrap_or(48).max(1);
         self.set_structure_mode(pos, mode);
         if let Some(b) = self.structure_block_mut(pos) {
             b.set_structure_name(&p.name);
-            b.pos = p.offset;
-            b.size = p.size;
+            b.pos = p.offset.map(|v| v.clamp(-size_limit, size_limit));
+            b.size = p.size.map(|v| v.clamp(0, size_limit));
             b.mirror = mirror;
             b.rotation = rotation;
             b.metadata = p.data.clone();
