@@ -2503,6 +2503,9 @@ mod native_entity_tests;
 mod dimension_transition_tests;
 
 #[cfg(test)]
+mod respawn_cooldown_tests;
+
+#[cfg(test)]
 mod effect_blend_tests;
 #[cfg(test)]
 mod level_sound_tests;
