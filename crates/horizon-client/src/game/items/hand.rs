@@ -136,11 +136,15 @@ impl Game<'_> {
         survival: f64,
         creative: f64,
     ) -> f64 {
-        let otherwise = if self.creative { creative } else { survival };
-        self.player
+        let vanilla = if self.creative { creative } else { survival };
+        let vanilla = self
+            .player
             .as_mut()
             .and_then(|p| p.attribute(attribute).ok())
-            .unwrap_or(otherwise)
+            .unwrap_or(vanilla);
+        let mut range = None;
+        self.native_entity_interaction_range(attribute, survival, creative, &mut range);
+        range.unwrap_or(vanilla)
     }
 
     /// `Player.entityInteractionRange`/`blockInteractionRange` for the tick's picks:
