@@ -2546,6 +2546,7 @@ dependencies = [
  "horizon-official-servers",
  "horizon-perf-share",
  "horizon-platform",
+ "horizon-pregen",
  "horizon-theme",
  "log",
  "winresource",
@@ -2663,6 +2664,14 @@ version = "0.1.0"
 dependencies = [
  "horizon-addresses",
  "horizon-port-pack",
+]
+
+[[package]]
+name = "horizon-pregen"
+version = "0.1.0"
+dependencies = [
+ "horizon-hooks",
+ "horizon-platform",
 ]
 
 [[package]]
