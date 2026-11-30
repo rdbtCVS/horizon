@@ -2219,13 +2219,24 @@ impl Game<'_> {
                     host.hub.broadcast(&C::PlayerInfoUpdate(*update));
                 }
                 HostEvent::Joined(conn) => {
-                    // The mods may refuse the login before the player is placed.
+                    // Reject players still inside an escalating anticheat kick cooldown before
+                    // placement or join announcements, stopping auto-reconnect spam.
                     if let Some((uuid, name)) = self
                         .lan
                         .as_ref()
                         .and_then(|host| host.hub.guest(conn))
                         .map(|g| (g.uuid, g.name.clone()))
                     {
+                        if self
+                            .lan
+                            .as_mut()
+                            .is_some_and(|host| host.hub.anticheat_reject_cooldown(conn, uuid))
+                        {
+                            log::info!(
+                                "[Anticheat] Refused {name} during escalating reconnect cooldown"
+                            );
+                            continue;
+                        }
                         let mut cancel = false;
                         let mut reason = None;
                         self.native_player_login(uuid, &name, &mut cancel, &mut reason);
@@ -3165,7 +3176,16 @@ impl Game<'_> {
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
-            .map(|g| (g.uuid, g.name.clone(), super::Dim::from_id(&g.dimension), g.position, g.yaw, g.pitch))
+            .map(|g| {
+                (
+                    g.uuid,
+                    g.name.clone(),
+                    super::Dim::from_id(&g.dimension),
+                    g.position,
+                    g.yaw,
+                    g.pitch,
+                )
+            })
         else {
             return;
         };
@@ -4492,8 +4512,8 @@ mod tests {
         let owner = [1, 2, 3, 4];
         let expected = Value::OptUuid(Some(0x00000001000000020000000300000004));
         for kind in ["minecraft:parrot", "minecraft:cat", "minecraft:wolf"] {
-            let mut mob = mob_of(kind)
-                .unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
+            let mut mob =
+                mob_of(kind).unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
             mob.extra.tame = true;
             mob.extra.owner = Some(owner);
             let metadata = |mob: &Mob| {
@@ -6618,7 +6638,11 @@ mod spawn_location_hook_tests {
                 assert_eq!(g.yaw, 90.0);
                 assert_eq!(g.dimension, "minecraft:overworld");
                 let other = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert_eq!(other.position, [3.0, 64.0, 5.0], "another guest is not moved");
+                assert_eq!(
+                    other.position,
+                    [3.0, 64.0, 5.0],
+                    "another guest is not moved"
+                );
             });
         });
     }
