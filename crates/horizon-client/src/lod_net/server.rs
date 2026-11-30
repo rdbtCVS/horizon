@@ -24,7 +24,7 @@
 //! and no request of the new level is judged against the old one.
 use super::{
     Bucket, MAX_DISTANCE, Offer, Request, SIDE,
-    cache::{self, TileCache},
+    cache::TileCache,
     encode_tile, refusal, reply, reply_id,
     throttle::Throttle,
     timing::{self, Worked},
@@ -634,7 +634,7 @@ impl WorkerShared {
             wake: Condvar::new(),
             parked: Condvar::new(),
             allowed: AtomicUsize::new(workers),
-            tiles: Mutex::new(TileCache::new(cache::MAX_BYTES)),
+            tiles: Mutex::new(TileCache::new(super::caches().memory)),
             worked: Mutex::default(),
             blocked: Mutex::default(),
             report: Mutex::new(timing::Report::starting_at(Instant::now())),
@@ -1193,6 +1193,20 @@ mod tests {
         wait_for("both answered", || tap.count() == 2);
         let got = tap.replies();
         assert!(!refused(&got[0]) && refused(&got[1]));
+        assert_eq!(lock(&seat.player).in_flight, 0);
+    }
+
+    #[test]
+    fn a_request_that_waited_for_the_tick_is_refused_when_the_player_settles_on_protected_terrain() {
+        let service = Service::with_workers(64, Vec::new(), 1);
+        let tap = Arc::new(Tap::default());
+        let seat = service.front().seat(1, tap.clone());
+        seat.request(&request(1, -16), Instant::now());
+        assert_eq!(lock(&seat.player).in_flight, 1);
+        // Settled with no source (`terrain_protected`): the request in reach is refused, not sampled.
+        seat.settle([0.0; 3], OVERWORLD, None);
+        assert_eq!(tap.count(), 1);
+        assert!(refused(&tap.replies()[0]));
         assert_eq!(lock(&seat.player).in_flight, 0);
     }
 
