@@ -1503,7 +1503,7 @@ struct Game<'a> {
     random_tick_sections: horizon_client::random_tick_sections::RandomTickSections,
     level_events: Vec<LevelEvent>,
     /// Falling models by state and selected-model address list; cleared on pack/atlas replacement.
-    falling_vertices: RefCell<HashMap<BlockStateId, Vec<(Vec<usize>, Vec<Vertex>)>>>,
+    falling_vertices: RefCell<HashMap<BlockStateId, Vec<(Vec<usize>, Vec<Vertex>, Vec<i32>)>>>,
     falling: horizon_client::join_seq::JoinList<FallingBlock, false>,
     /// Blocks the server shows for a moment (`ClientboundAddTransientBlockPacket`).
     transient_blocks: transient_blocks::TransientBlocks,
@@ -6026,18 +6026,39 @@ impl Game<'_> {
             if !falling_block_visible(f.state, self.world.block(x, y, z)) {
                 continue;
             }
-            let Some((_, tint)) = self.falling_block_face_sprite(f.state) else {
+            if self.falling_block_face_sprite(f.state).is_none() {
                 continue;
-            };
+            }
             let light = self.world.light(x, y + 1, z);
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            // `FallingBlockRenderer.extractRenderState`: the biome at
+            // `BlockPos.containing(x, boundingBox.maxY, z)`, unblended
+            // (`MovingBlockRenderState.getBlockTint`), on tinted faces only.
+            let tint_y = horizon_client::falling_block::bounds(f.position)
+                .max(horizon_core::geometry::Axis::Y)
+                .floor() as i32;
+            let (cx, cz) = (x >> 4, z >> 4);
+            let chunks = &self.world.chunks;
+            let region: [[Option<&horizon_client::chunk::Chunk>; 3]; 3] =
+                std::array::from_fn(|dz| {
+                    std::array::from_fn(|dx| {
+                        chunks
+                            .get(&(cx + dx as i32 - 1, cz + dz as i32 - 1))
+                            .map(|c| &**c)
+                    })
+                });
+            let tint = self.pack.context.tables.block_tints(
+                f.state,
+                [x, tint_y, z],
+                &region,
+                world_biomes!(self),
+                self.streaming.biome_zoom,
+                0,
+                self.streaming.nether_shading,
+            );
             let start = out.len();
             self.mark_motion(start, Self::MOTION_OBJECT | u64::from(f.id));
-            self.falling_model_vertices(f.state, f.start_pos, o, packed, &mut out);
-            let tint = horizon_client::mobs::render::abgr(tint);
-            for vertex in &mut out[start..] {
-                vertex.color = horizon_client::hud_layout::multiply(vertex.color, tint);
-            }
+            self.falling_model_vertices(f.state, f.start_pos, o, packed, tint, &mut out);
         }
         self.mark_motion(out.len(), 0);
         self.mark_entity(out.len(), "");
