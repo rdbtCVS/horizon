@@ -3,13 +3,16 @@
 use super::*;
 
 impl Game<'_> {
-    /// Cache only model-dependent work, never an entity's seed, light or pose.
+    /// Cache only model-dependent work, never an entity's seed, light, tint or pose.
+    /// `tint` colours each face by its tint index (`MovingBlockRenderState.getBlockTint`):
+    /// `None` leaves the face untinted, as `ModelBlockRenderer` does for index -1.
     pub(super) fn falling_model_vertices(
         &self,
         state: BlockStateId,
         start_pos: BlockPos,
         origin: glam::Vec3,
         light: u32,
+        tint: impl Fn(i32) -> Option<u32>,
         out: &mut Vec<Vertex>,
     ) {
         // `FallingBlockRenderer`: the model is picked by the block's starting position.
@@ -21,46 +24,65 @@ impl Game<'_> {
         // Keep multipart order and duplicates: both affect the emitted vertices.
         let mut cache = self.falling_vertices.borrow_mut();
         let entries = cache.entry(state).or_default();
-        let index = entries.iter().position(|(ptrs, _)| {
+        let index = entries.iter().position(|(ptrs, _, _)| {
             ptrs.iter()
                 .copied()
                 .eq(models.iter().map(|(_, m)| *m as *const _ as usize))
         });
         let index = index.unwrap_or_else(|| {
+            // Untinted here; each entity's biome tint is applied per draw below.
             let mut vertices = Vec::new();
-            self.block_model_vertices(state, seed, glam::Mat4::IDENTITY, 0, false, &mut vertices);
+            self.tinted_block_model_vertices(
+                state,
+                seed,
+                glam::Mat4::IDENTITY,
+                |_| 0,
+                false,
+                |_| None,
+                &mut vertices,
+            );
+            let faces: Vec<_> = models
+                .iter()
+                .flat_map(|(_, model)| model.faces.iter())
+                .filter(|face| {
+                    self.pack
+                        .layer_names
+                        .get(&face.layer)
+                        .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
+                })
+                .collect();
             // Preserve the original coordinates, including signed zero, rather
             // than composing an identity transform with the frame's translation.
-            let positions = models.iter().flat_map(|(_, model)| {
-                model
-                    .faces
-                    .iter()
-                    .filter(|face| {
-                        self.pack
-                            .layer_names
-                            .get(&face.layer)
-                            .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
-                    })
-                    .flat_map(|face| face.quad.positions)
-            });
+            let positions = faces.iter().flat_map(|face| face.quad.positions);
             for (vertex, pos) in vertices.iter_mut().zip(positions) {
                 vertex.pos = pos;
             }
+            let tint_indices = faces
+                .iter()
+                .flat_map(|face| [face.quad.tint_index; 4])
+                .collect();
             let ptrs = models
                 .iter()
                 .map(|(_, m)| *m as *const _ as usize)
                 .collect();
-            entries.push((ptrs, vertices));
+            entries.push((ptrs, vertices, tint_indices));
             entries.len() - 1
         });
         let start = out.len();
-        out.extend_from_slice(&entries[index].1);
+        let (_, vertices, tint_indices) = &entries[index];
+        out.extend_from_slice(vertices);
         let matrix = glam::Mat4::from_translation(origin);
-        for vertex in &mut out[start..] {
+        for (vertex, &tint_index) in out[start..].iter_mut().zip(tint_indices) {
             vertex.pos = matrix
                 .transform_point3(glam::Vec3::from_array(vertex.pos))
                 .to_array();
             vertex.light = light;
+            if let Some(t) = tint(tint_index) {
+                vertex.color = horizon_client::hud_layout::multiply(
+                    vertex.color,
+                    horizon_client::mobs::render::abgr(t),
+                );
+            }
         }
         self.lit_entity(start..out.len());
     }
@@ -378,27 +400,29 @@ mod geometry_tests {
                         glam::Vec3::new(-0.0, -17.75, 2.5),
                         0x5080,
                     ),
+                    (
+                        "minecraft:grass_block",
+                        BlockPos::new(4, 64, -7),
+                        glam::Vec3::new(1.5, 3.0, -2.25),
+                        0xf0f0,
+                    ),
                 ] {
                     let state = game.pack.assets.registry.default_state(name).unwrap();
                     let seed = horizon_core::random::position_seed(pos);
+                    // A stand-in biome colour on tinted faces only, as vanilla tints them.
+                    let tint = |index: i32| (index >= 0).then_some(0x5A_A0_3C);
                     let mut expected = Vec::new();
-                    game.block_model_vertices(
+                    game.tinted_block_model_vertices(
                         state,
                         seed,
                         glam::Mat4::from_translation(origin),
-                        light,
+                        |_| light,
                         false,
+                        tint,
                         &mut expected,
                     );
                     let mut actual = Vec::new();
-                    game.falling_model_vertices(state, pos, origin, light, &mut actual);
-                    let (_, tint) = game.falling_block_face_sprite(state).unwrap();
-                    let tint = horizon_client::mobs::render::abgr(tint);
-                    for vertices in [&mut expected, &mut actual] {
-                        for v in vertices {
-                            v.color = horizon_client::hud_layout::multiply(v.color, tint);
-                        }
-                    }
+                    game.falling_model_vertices(state, pos, origin, light, tint, &mut actual);
                     assert!(!expected.is_empty());
                     assert_eq!(actual.len(), expected.len());
                     for (a, b) in actual.iter().zip(&expected) {
