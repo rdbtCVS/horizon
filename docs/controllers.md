@@ -291,10 +291,10 @@ draws its own buttons. That is all: nothing else names the screen.
 
 Every control also needs a focus target, or the pad can't reach it. `ui::button` and its kin register
 themselves, as does `settings_shell::foot_button`. `graphics_style::button` and `screen_draw::button` only
-paint, so anything drawn with them, or by hand, needs its own
-`widgets::record` or `widgets::target_as`. A focus screen with any target has no crosshair, so register all
-of it. The `every_screen_has_targets` case of `tools/pad_menu_e2e.py` fails on a focus screen that
-registers nothing, unless its allowlist names it.
+paint, so anything drawn with them, or by hand, needs its own `widgets::record` or `widgets::target_as`
+(on a mod's screen, [`DrawContext::focus_target`](modding/src/how-to/client/controller-focus.md)). A focus
+screen with any target has no crosshair, so register all of it. The `every_screen_has_targets` case of
+`tools/pad_menu_e2e.py` fails on a focus screen that registers nothing, unless its allowlist names it.
 
 | Action | Pad button | With the button disabled |
 |---|---|---|
@@ -579,9 +579,8 @@ it waits for A on the chat box. It types into chat (local and server), signs, bo
 every options page's fields (searches, the packs', the language list's,
 splitscreen profiles), the creative and recipe-book searches, the mod browser's search, the anvil, the
 LAN screen's port and its game rules, a server dialog's inputs, command blocks, the game master blocks'
-edit screens, Player Social's search and Debug Options' search. The one exception is a native mod's
-own screen (`Screen::Mod`), which takes its input through the screen hooks: the keyboard types nothing
-there.
+edit screens, Player Social's search, Debug Options' search and a focused text field on a native mod's
+own screen (`Screen::Mod`), whose keys and text reach the mod through its screen hooks.
 
 Done (Menu, or the keyboard's Done key) closes the keyboard, and on the way:
 
