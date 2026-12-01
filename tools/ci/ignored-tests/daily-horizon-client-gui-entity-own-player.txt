@@ -1,0 +1,1 @@
+horizon-client game::gui_entity::tests::the_own_players_copy_wears_its_armour_and_has_its_entity_id lib daily game-boot

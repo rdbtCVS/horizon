@@ -202,10 +202,32 @@ impl Game<'_> {
     fn existing_gui_entity(&self, handle: mod_api::EntityRef) -> Result<Mob, GuiEntityError> {
         let found = match self.native_entity_read_target(handle) {
             Some(Target::Mob(id)) => self.mobs.iter().find(|m| m.id == id && !m.removed),
-            Some(Target::Player) => self.player_model.as_ref(),
+            Some(Target::Player) => {
+                let model = self.player_model.as_ref();
+                return model
+                    .map(|m| self.own_player_copy(m))
+                    .ok_or(GuiEntityError::NoEntity);
+            }
             _ => None,
         };
         Ok(found.ok_or(GuiEntityError::NoEntity)?.clone())
+    }
+
+    /// A copy of this window's own player's `model` as the player is: it wears the player's
+    /// armour (`armor`, kept apart from the model) and has the player's entity id, not the
+    /// model's 0, so it draws as `draw_player_preview` draws it and the mods' layers are told
+    /// the player's id.
+    fn own_player_copy(&self, model: &Mob) -> Mob {
+        let mut copy = model.clone();
+        copy.id = u32::try_from(self.own_entity_id()).unwrap_or(copy.id);
+        for (slot, stack) in horizon_items::equipment::ARMOR.into_iter().zip(&self.armor) {
+            copy.extra.set_slot_stack(slot, stack.clone());
+        }
+        // The held stacks, as the world's held items read the own player's (`held_item_geometry`).
+        let (main, off) = (horizon_items::equipment::MAINHAND, horizon_items::equipment::OFFHAND);
+        copy.extra.set_slot_stack(main, self.stack_in(self.selected).cloned());
+        copy.extra.set_slot_stack(off, self.stack_in(super::shield::OFFHAND_SLOT).cloned());
+        copy
     }
 
     /// A new entity of living type `kind` loaded from `data`, made for drawing only.
@@ -264,6 +286,12 @@ impl Game<'_> {
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         // A screen's entity: custom entity model animations see is_in_gui = 1.
         let worn = self.mob_armor_layers(mob);
+        // A player's or mannequin's armour: AvatarRenderer's HumanoidArmorLayer, as in the world.
+        let armor = if horizon_client::mobs::render::avatar(mob) {
+            self.worn_armor_layers(mob)
+        } else {
+            Vec::new()
+        };
         horizon_client::mobs::cem_anim::in_gui(|| {
             if modded {
                 return;
@@ -276,13 +304,32 @@ impl Game<'_> {
                 FULL_BRIGHT,
                 self.res.mob_data(),
                 &worn,
-                &[],
+                &armor,
                 Default::default(),
                 added.is_some().then_some(&mut parts),
                 out,
             );
         });
+        self.avatar_layers_geometry(mob, partial, camera, out);
         self.mod_layer_geometry(mob, None, parts, added, partial, camera, FULL_BRIGHT, out);
+    }
+
+    /// The layers `AvatarRenderer` adds over a player's or mannequin's model besides its
+    /// armour: `WingsLayer`, `ParrotOnShoulderLayer`, `PlayerItemInHandLayer` and
+    /// `CustomHeadLayer` (a carved pumpkin, a skull or a player head), as the inventory
+    /// preview draws them (`draw_player_preview`): unlit, since the screen lights the seen
+    /// faces itself. A spectator draws none (`AvatarRenderer.shouldRenderLayers`).
+    fn avatar_layers_geometry(&self, mob: &Mob, partial: f32, camera: DVec3, out: &mut Vec<Vertex>) {
+        use horizon_client::mobs::render::{avatar, layers_shown};
+        if !avatar(mob) || !layers_shown(mob) {
+            return;
+        }
+        let chest = mob.extra.slot_id(horizon_items::equipment::CHEST);
+        self.player_elytra_geometry(mob, chest, camera, partial, FULL_BRIGHT, out);
+        self.shoulder_parrots_geometry(mob, camera, partial, FULL_BRIGHT, out);
+        let alpha = f64::from(partial);
+        self.held_item_geometry(mob, camera, alpha, FULL_BRIGHT, false, None, out);
+        self.head_item_geometry(mob, camera, alpha, FULL_BRIGHT, false, out);
     }
 }
 
@@ -458,6 +505,67 @@ mod tests {
             pitch: 0.0,
         };
         assert!(!GuiEntityView::new([0.0, 0.0, 50.0, 70.0], 30.0, 0.0, nan).is_drawable());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn the_own_players_copy_wears_its_armour_and_has_its_entity_id() {
+        use horizon_client::{items::ItemStack, motion::PlayerMotion};
+        use horizon_items::equipment::{CHEST, HEAD};
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let mut player = PlayerMotion::new(game.motion, Position::new(0.5, 64.0, 0.5)).unwrap();
+            player.entity_id = 42;
+            game.player = Some(player);
+            let kind = game.res.player_type().clone().unwrap();
+            let model = Mob::new(0, kind, Position::ZERO, 0.0);
+            game.armor[0] = Some(ItemStack::new("minecraft:diamond_helmet", 1));
+            let copy = game.own_player_copy(&model);
+            assert_eq!(copy.id, 42);
+            let worn = |m: &Mob, slot| m.extra.slot_stack(slot).map(|s| s.item.to_string());
+            assert_eq!(worn(&copy, HEAD).as_deref(), Some("minecraft:diamond_helmet"));
+            assert_eq!(worn(&copy, CHEST), None);
+            // The held stacks too, for the held items.
+            game.selected = 0;
+            game.inventory.resize(game.inventory.len().max(1), None);
+            game.inventory[0] = Some(ItemStack::new("minecraft:diamond_sword", 1));
+            let copy = game.own_player_copy(&model);
+            let main = horizon_items::equipment::MAINHAND;
+            assert_eq!(worn(&copy, main).as_deref(), Some("minecraft:diamond_sword"));
+            // A player's armour is drawn by the avatar's armour layers, as in the world.
+            assert!(!game.worn_armor_layers(&copy).is_empty(), "the helmet is drawn");
+            assert!(game.worn_armor_layers(&model).is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_screens_player_draws_its_head_item_wings_and_held_item() {
+        use horizon_client::items::ItemStack;
+        use horizon_items::equipment::{CHEST, HEAD, MAINHAND};
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let kind = game.res.player_type().clone().unwrap();
+            let mut player = Mob::new(7, kind, Position::ZERO, 0.0);
+            let drawn = |m: &Mob| {
+                let mut out = Vec::new();
+                game.gui_entity_geometry(m, &mut out);
+                out.len()
+            };
+            let mut count = drawn(&player);
+            // CustomHeadLayer, WingsLayer and PlayerItemInHandLayer, as the inventory preview.
+            for (slot, item) in [
+                (HEAD, "minecraft:carved_pumpkin"),
+                (CHEST, "minecraft:elytra"),
+                (MAINHAND, "minecraft:diamond_sword"),
+            ] {
+                player.extra.set_slot_stack(slot, Some(ItemStack::new(item, 1)));
+                let now = drawn(&player);
+                assert!(now > count, "{item} is drawn");
+                count = now;
+            }
+            // A spectator draws no layers, only its head.
+            player.extra.spectator = true;
+            assert!(drawn(&player) < count);
+        });
     }
 
     #[test]
