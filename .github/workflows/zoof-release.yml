@@ -1,0 +1,377 @@
+name: zoof release
+# Builds Horizon releases for zoof-cmd/horizon from GitHub-hosted runners only.
+# Artifacts: horizon-linux-x86_64.tar.gz, horizon-windows-x64.zip, horizon-source.tar.gz, SHA256SUMS (+ SDK if built).
+# Published to GitHub Releases with tag nightly-<YYYY-MM-DD>-<short-sha>.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'mods/**'
+      - 'tools/**'
+      - 'xtask/**'
+      - 'research-lock.json'
+      - '.github/workflows/zoof-release.yml'
+
+permissions:
+  contents: write
+
+env:
+  # Nightly version shown by the game (date + short commit).
+  NIGHTLY_DATE: ${{ github.event.workflow_run && github.event.workflow_run.created_at || github.event.head_commit.timestamp || github.run_started_at }}
+  # HORIZON_VERSION is set per-job to the same value.
+  HORIZON_NIGHTLY: ""  # Filled in release job
+
+jobs:
+  # ------------------------------------------------------------------------
+  # 1) wasm-std: shared wasm standard library for the game UI.
+  # ------------------------------------------------------------------------
+  wasm-std:
+    name: wasm-std
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read Rust version
+        id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rust-src
+          targets: wasm32-unknown-unknown
+      - name: Build wasm standard library
+        run: |
+          mkdir -p wasm-std
+          cargo run --locked -p cargo-horizon-mod -- wasm-std wasm-std/horizon-wasm-std.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm-std
+          path: wasm-std/horizon-wasm-std.wasm
+          if-no-files-found: error
+          retention-days: 3
+
+  # ------------------------------------------------------------------------
+  # 2) exporters: compile the Java exporters on Ubuntu (not macOS).
+  #    Requires JDK 25 (from research-lock.json) and Minecraft 26.3 client/server
+  #    jars + libraries from piston-meta.mojang.com, pinned by research-lock.json.
+  # ------------------------------------------------------------------------
+  exporters:
+    name: exporters
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      RUSTC_WRAPPER: ''
+      RUSTC_WORKSPACE_WRAPPER: ''
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          clean: true
+      - name: Read Rust version
+        id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8a115a6c8a # v4.7.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Download Minecraft 26.3 from Mojang (pinned by research-lock.json)
+        run: python3 tools/zoof/fetch_minecraft.py "$RUNNER_TEMP/minecraft"
+      - name: Build horizon-prepare
+        run: |
+          cargo build --release --locked -p horizon-prepare
+      - name: Import Minecraft and prepare once (compiles the exporters on demand)
+        run: |
+          set -euo pipefail
+          # compile-exporters reads the files a preparation imported into .local; this checkout has none yet.
+          target/release/horizon-prepare --prepare --root "$PWD" --java-home "$JAVA_HOME" \
+            --minecraft-dir "$RUNNER_TEMP/minecraft" --server-jar "$RUNNER_TEMP/minecraft/server.jar" \
+            --output "$RUNNER_TEMP/prepared"
+      - name: Compile and validate exporters
+        run: |
+          set -euo pipefail
+          rm -rf .local/exporters
+          BUNDLE=$(target/release/horizon-prepare compile-exporters --root "$PWD" --java-home "$JAVA_HOME" | tail -1)
+          mkdir -p exporters
+          cp -R "$BUNDLE/server" "$BUNDLE/client" "$BUNDLE/manifest.json" exporters/
+          # Only Horizon's own classes go into a build, never Minecraft's.
+          if find exporters -type f ! -name '*.class' ! -path exporters/manifest.json | grep .; then
+            echo "::error::unexpected files in exporters"; exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: original-exporters
+          path: exporters/
+          if-no-files-found: error
+          retention-days: 3
+
+  # ------------------------------------------------------------------------
+  # 3) build: matrix for linux x86_64 (ubuntu-22.04) and windows x64 (windows-2022).
+  #    Builds horizon-client, horizon-ctl, horizon-prepare, horizon-server.
+  #    Packages with cargo xtask package (same structure as official releases).
+  # ------------------------------------------------------------------------
+  build:
+    needs: [wasm-std, exporters]
+    name: build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            dir: horizon-linux-x86_64
+            asset: horizon-linux-x86_64.tar.gz
+            exe: ''
+          - name: windows
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            dir: horizon-windows-x64
+            asset: horizon-windows-x64.zip
+            exe: .exe
+            pe_arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.name == 'windows' && 120 || 90 }}
+    env:
+      RUSTFLAGS: ${{ matrix.name == 'windows' && '-C target-feature=+crt-static' || '' }}
+      # HORIZON_VERSION: "nightly-YYYY-MM-DD" (built into the binary via horizon_core::release)
+      # HORIZON_NIGHTLY: "YYYY-MM-DD <short-sha>" (shown by the game)
+      NIGHTLY_DATE: ${{ github.run_started_at }}
+      BIN: target/${{ matrix.target }}/release
+      RUSTC_WRAPPER: ''
+      RUSTC_WORKSPACE_WRAPPER: ''
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          clean: true
+      - name: Read Rust version
+        id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - name: Compute nightly version strings
+        id: nightly
+        run: |
+          DATE=$(date -u +%Y-%m-%d -d "${{ env.NIGHTLY_DATE }}")
+          SHORT=${GITHUB_SHA:0:7}
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "short=${SHORT}" >> "$GITHUB_OUTPUT"
+          echo "version=nightly-${DATE}" >> "$GITHUB_OUTPUT"
+          echo "nightly=${DATE} ${SHORT}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: ${{ matrix.target }}
+      - name: Set HORIZON_VERSION and HORIZON_NIGHTLY
+        run: |
+          echo "HORIZON_VERSION=${{ steps.nightly.outputs.version }}" >> "$GITHUB_ENV"
+          echo "HORIZON_NIGHTLY=${{ steps.nightly.outputs.nightly }}" >> "$GITHUB_ENV"
+      - name: ALSA and udev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: zoof-${{ matrix.name }}
+          save-if: true
+      - name: Build game, horizon-ctl, horizon-prepare, horizon-server
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            -p horizon-official --bin horizon-official \
+            -p horizon-client-lib --bin horizon-ctl \
+            -p horizon-prepare --bin horizon-prepare \
+            -p horizon-server --bin horizon-server
+      - name: Rename horizon-official to horizon-client
+        run: cp -f "$BIN/horizon-official${{ matrix.exe }}" "$BIN/horizon-client${{ matrix.exe }}"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm-std
+          path: wasm-std
+      - name: Install wasm standard library
+        run: cp wasm-std/horizon-wasm-std.wasm "$BIN/horizon-wasm-std.wasm"
+      - name: Verify all binaries exist
+        run: |
+          for binary in horizon-client horizon-ctl horizon-prepare horizon-server; do
+            test -f "$BIN/$binary${{ matrix.exe }}" || { echo "::error::$BIN/$binary${{ matrix.exe }} is missing"; exit 1; }
+          done
+      - name: Verify Windows executable architecture
+        if: runner.os == 'Windows'
+        run: |
+          python tools/check_pe_arch.py "${{ matrix.pe_arch }}" \
+            "$BIN/horizon-client${{ matrix.exe }}" "$BIN/horizon-ctl${{ matrix.exe }}" \
+            "$BIN/horizon-prepare${{ matrix.exe }}" "$BIN/horizon-server${{ matrix.exe }}"
+      - name: Check imports (no non-system libraries)
+        run: |
+          for binary in horizon-client horizon-ctl horizon-prepare horizon-server; do
+            file="$BIN/$binary${{ matrix.exe }}"
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              python tools/check_imports.py "$file"
+            else
+              python3 tools/check_imports.py "$file"
+            fi
+          done
+      - name: Verify baseline x86-64 (no POPCNT/LZCNT)
+        if: runner.os != 'Windows' && runner.os != 'macOS'
+        run: |
+          rustup component add llvm-tools
+          python3 tools/check_cpu_baseline.py \
+            $(for binary in horizon-client horizon-ctl horizon-prepare horizon-server; do echo "$BIN/$binary${{ matrix.exe }}"; done)
+      - name: Smoke test --version
+        run: |
+          for binary in horizon-prepare horizon-server; do
+            out=$("$BIN/$binary${{ matrix.exe }}" --version | tr -d '\r')
+            echo "$out"
+            [[ "$out" == "$binary $HORIZON_VERSION" ]] || { echo "::error::expected $binary $HORIZON_VERSION"; exit 1; }
+          done
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: original-exporters
+          path: exporters
+      - name: Package with xtask
+        run: |
+          set -euo pipefail
+          cargo run --locked -p xtask -- package "$BIN/horizon-client${{ matrix.exe }}" "dist/${{ matrix.dir }}"
+          # Windows x64: fetch Microsoft's DXC (dxcompiler.dll) for integrated GPU shader compilation
+          if [[ "${{ matrix.name }}" == "windows" ]]; then
+            python tools/ci/fetch_dxc.py "dist/${{ matrix.dir }}"
+          fi
+          cd dist
+          rm -f "${{ matrix.asset }}"
+          case "${{ matrix.asset }}" in
+            *.tar.gz) tar czf "${{ matrix.asset }}" "${{ matrix.dir }}" ;;
+            *) if [[ "$RUNNER_OS" == "Windows" ]]; then 7z a -tzip "${{ matrix.asset }}" "${{ matrix.dir }}" > /dev/null
+               else
+                 ditto -c -k --norsrc --noextattr --noqtn --keepParent "${{ matrix.dir }}" "${{ matrix.asset }}"
+                 if unzip -Z1 "${{ matrix.asset }}" | grep -E '(^|/)(\._|__MACOSX/)'; then
+                   echo "::error::macOS metadata files in ${{ matrix.asset }}"; exit 1
+                 fi
+               fi ;;
+          esac
+          ls -l "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 3
+
+  # ------------------------------------------------------------------------
+  # 4) source: git archive of the commit (tools/, mods/horizon/src/test/java,
+  #    crates/horizon-prepare, research-lock.json, LICENSE, LICENSES).
+  # ------------------------------------------------------------------------
+  source:
+    name: source archive
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Create source archive
+        run: |
+          # The whole commit: the LGPL source of these builds, and what native mods compile against.
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="horizon-${GITHUB_SHA:0:7}/" -o dist/horizon-source.tar.gz HEAD
+          ls -l dist/horizon-source.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: horizon-source
+          path: dist/horizon-source.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  # ------------------------------------------------------------------------
+  # 6) release: create SHA256SUMS, tag, and GitHub Release.
+  # ------------------------------------------------------------------------
+  release:
+    name: create release
+    needs: [build, source]
+    if: always() && needs.build.result == 'success' && needs.source.result == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: horizon-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: horizon-source
+          path: dist
+      - name: Set version variables
+        id: vars
+        run: |
+          DATE=$(date -u +%Y-%m-%d -d "${{ github.run_started_at }}")
+          SHORT=${GITHUB_SHA:0:7}
+          TAG="nightly-${DATE}-${SHORT}"
+          TITLE="Nightly ${DATE} · ${SHORT}"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "short=${SHORT}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-source.tar.gz > SHA256SUMS
+          # Add SDK assets if present
+          if [ -f sdk.json ]; then
+            sha256sum sdk.json >> SHA256SUMS
+          fi
+          for f in runtime-*.tar.xz api-*.tar.xz engine-*.tar.xz build-data.tar.xz surface.json; do
+            [ -f "$f" ] && sha256sum "$f" >> SHA256SUMS
+          done
+          cat SHA256SUMS
+      - name: Check if tag already exists
+        id: check_tag
+        run: |
+          if git ls-remote --tags origin | grep -q "refs/tags/${{ steps.vars.outputs.tag }}"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare SDK asset list
+        id: sdk_assets
+        run: |
+          cd dist
+          ASSETS=()
+          if [ -f sdk.json ]; then ASSETS+=("sdk.json"); fi
+          for f in runtime-*.tar.xz api-*.tar.xz engine-*.tar.xz build-data.tar.xz surface.json; do
+            [ -f "$f" ] && ASSETS+=("$f")
+          done
+          echo "assets=${ASSETS[*]}" >> "$GITHUB_OUTPUT"
+      - name: Create GitHub Release
+        if: steps.check_tag.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.vars.outputs.tag }}
+          TITLE: ${{ steps.vars.outputs.title }}
+          SDK_ASSETS: ${{ steps.sdk_assets.outputs.assets }}
+        run: |
+          cd dist
+          gh release create "$TAG" --target "${GITHUB_SHA}" --latest \
+            --title "$TITLE" --notes "Nightly build from commit ${GITHUB_SHA:0:7}" \
+            horizon-linux-x86_64.tar.gz \
+            horizon-windows-x64.zip \
+            horizon-source.tar.gz \
+            SHA256SUMS \
+            $SDK_ASSETS
+        shell: bash
+      - name: Release skipped (tag exists)
+        if: steps.check_tag.outputs.exists == 'true'
+        run: echo "Tag ${{ steps.vars.outputs.tag }} already exists, skipping release creation."
