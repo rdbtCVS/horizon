@@ -1083,7 +1083,7 @@ impl Game<'_> {
             return false;
         }
         self.map(id)
-            .and_then(|map| map.paint(colors))
+            .and_then(|mut map| map.paint(colors))
             .unwrap_or(false)
     }
     /// `MapItemSavedData.setLocked` for a mod's call (`set_locked`). False on a client, for a
@@ -1093,7 +1093,7 @@ impl Game<'_> {
             return false;
         }
         match self.map(id) {
-            Some(map) => {
+            Some(mut map) => {
                 map.set_locked(locked);
                 true
             }

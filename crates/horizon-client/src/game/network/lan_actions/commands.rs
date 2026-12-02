@@ -137,6 +137,7 @@ impl Game<'_> {
     /// The guests' queued commands, run with the hub in `self.lan` so that
     /// they reach the other players too (`/give Bob`, `/tp Bob`, `/kick`).
     pub(in crate::game) fn run_guest_commands(&mut self) {
+        self.retry_deferred_commands();
         loop {
             let Some(host) = self.lan.as_mut() else {
                 return;
@@ -163,7 +164,10 @@ impl Game<'_> {
     ) -> Option<(bool, Vec<horizon_client::text::Text>)> {
         let swap = self.enter_guest(c.conn)?;
         self.chat_capture = Some(Vec::new());
+        self.regions.routed_away = false;
         let level = std::mem::replace(&mut self.ui.registries.permission, c.permission);
+        self.regions.deferrable =
+            !c.quiet && crate::game::region_tasks::is_teleport_command(&c.command);
         let mut ok = if self.perform_native_command(c.conn, c.permission, &c.command) {
             true
         } else if c.quiet {
@@ -172,8 +176,18 @@ impl Game<'_> {
             self.run_command(&c.command)
         };
         self.ui.registries.permission = level;
+        self.regions.deferrable = false;
         let mut lines = self.chat_capture.take().unwrap_or_default();
+        // What the command sent to other regions (region_scatter.rs): their answers come in a tick or two.
+        let scattered = self.take_scattered();
+        let routed = std::mem::take(&mut self.regions.routed_away);
         self.leave_guest(swap);
+        // The command asked another region something: it is held, and run again from the start once the answer
+        // is in. What its failed run said is not told.
+        if std::mem::take(&mut self.regions.command_deferred) {
+            self.hold_command(c);
+            return Some((true, Vec::new()));
+        }
         if !self.save_after_guest_turn.is_empty() {
             let deferred = std::mem::take(&mut self.save_after_guest_turn);
             ok = self.finish_deferred_save_all(deferred, &mut lines) && ok;
@@ -187,6 +201,17 @@ impl Game<'_> {
         }
         // What the command earned is announced before its feedback.
         self.announce_guest_advancements();
+        if !scattered.is_empty() {
+            // A command given whole to another game did nothing here: what that game says is what is told.
+            let local = crate::game::region_tasks::Outcome {
+                ok: ok && !routed,
+                lines: lines.clone(),
+                ..Default::default()
+            };
+            self.hold_for_regions(c.conn, scattered, local);
+            self.send_admin_feedback(Some(c.conn));
+            return Some((ok, lines));
+        }
         for line in &lines {
             let Some(host) = self.lan.as_ref() else {
                 return Some((ok, lines));
@@ -202,6 +227,42 @@ impl Game<'_> {
         // The other operators hear of it; never the player whose command it was.
         self.send_admin_feedback(Some(c.conn));
         Some((ok, lines))
+    }
+
+    /// Holds the lines of a command that also ran in other regions until they answer, then tells the player what
+    /// the regions where it did something said (or, where it did nothing anywhere, its own region's failure).
+    fn hold_for_regions(
+        &mut self,
+        conn: u32,
+        scattered: Vec<(
+            std::sync::mpsc::Receiver<crate::game::region_tasks::Outcome>,
+            usize,
+        )>,
+        local: crate::game::region_tasks::Outcome,
+    ) {
+        let Some(sender) = self
+            .lan
+            .as_ref()
+            .and_then(|h| h.hub.guest(conn))
+            .map(|g| g.sender.clone())
+        else {
+            return;
+        };
+        self.regions.tasks.gather(
+            scattered,
+            local,
+            Box::new(move |_, local, got| {
+                for line in crate::game::region_tasks::merged_lines(local, got) {
+                    sender.send(
+                        C::SystemChat(play::SystemChat {
+                            content: horizon_client::lan::data::component_nbt(&line.component()),
+                            overlay: false,
+                        })
+                        .encode(),
+                    );
+                }
+            }),
+        );
     }
 
     /// The `broadcastToAdmins` lines a command queued (`source`: the guest

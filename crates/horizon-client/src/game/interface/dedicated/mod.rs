@@ -1656,7 +1656,11 @@ impl Game<'_> {
                 crashed = Some(panic_message(payload.as_ref()));
                 break;
             }
-            let players = self.lan.as_ref().map_or(0, |h| h.hub.online_count());
+            // The players a region holds count too: with regions on, the server's own hub can hold nobody.
+            let players = self
+                .lan
+                .as_ref()
+                .map_or(0, |h| h.hub.online_or_away_count());
             // Vanilla reads pauseWhenEmptySeconds on every tick, so management changes take effect
             // without restarting the server.
             let pause_after = state.pause_when_empty_seconds.wrapping_mul(20);
@@ -1744,6 +1748,7 @@ impl Game<'_> {
             }
             // MinecraftServer.tickServer records each tick's time, for /tick query (and the status).
             self.clock.record(tick_start.elapsed());
+            super::health::record_tick(tick_start.elapsed());
             state.perf.tick(
                 state.perf_epoch.elapsed().as_secs_f64(),
                 tick_start.elapsed().as_secs_f32() * 1000.0,
@@ -1943,6 +1948,8 @@ impl Game<'_> {
             .map(|e| (e.user.id, e.level as u8))
             .collect();
         self.resend_commands_filtered();
+        // The players of the other regions get their levels again too.
+        self.server_lists_changed();
     }
 
     /// The mods' say on `user` getting the permission level `new` (0 for `deop`) in the
@@ -2032,6 +2039,35 @@ impl Game<'_> {
     /// One console line, then the operators' share of its feedback.
     fn console_line(&mut self, state: &mut ServerState, line: &str) {
         self.console_line_telling(state, line, state.broadcast_console);
+        self.hold_console_scatter(Vec::new(), None);
+    }
+
+    /// A console line that also ran in other regions (region_scatter.rs) is told once they have answered:
+    /// the lines of the regions where it did something, or the console's own failure. `output` is what the line
+    /// logged meanwhile and `reply` where the answer goes (the control socket's request), if it came from there.
+    pub(in crate::game) fn hold_console_scatter(
+        &mut self,
+        output: Vec<String>,
+        reply: Option<std::sync::mpsc::Sender<String>>,
+    ) -> bool {
+        let Some((scattered, local)) = self.regions.console_scattered.take() else {
+            return false;
+        };
+        self.regions.tasks.gather(
+            scattered,
+            local,
+            Box::new(move |game, local, got| {
+                let mut output = output;
+                for line in crate::game::region_tasks::merged_lines(local, got) {
+                    output.push(line.plain());
+                    game.console_reply(line);
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(serde_json::json!({ "output": output }).to_string());
+                }
+            }),
+        );
+        true
     }
 
     /// One console line run as `RconConsoleSource` runs an RCON command: the same console at level 4,
@@ -2044,6 +2080,9 @@ impl Game<'_> {
 
     /// `console_line` with `inform` as `CommandSource.shouldInformAdmins`.
     fn console_line_telling(&mut self, state: &mut ServerState, line: &str, inform: bool) {
+        // No region comes home for the console: a command on a place runs in the region that owns it, one on targets
+        // in the regions that hold them, and what only the server keeps here (region_scatter.rs). `save-all` saves
+        // each region's own part on its thread (region_saves.rs).
         self.console_broadcast = Some(inform);
         self.console_command(state, line);
         self.console_broadcast = None;
@@ -2494,26 +2533,42 @@ impl Game<'_> {
                     h.hub.say(name, &message);
                 }
             }
-            _ => {
-                // The game's dispatcher, captured for the console.
-                self.chat_capture = Some(Vec::new());
-                // A command a native mod registered goes to the mods first,
-                // looked up by the same first word the match above read.
-                if !self.perform_native_console_command(line.trim()) {
-                    self.as_console_in_overworld(|g| g.run_command(line));
-                }
-                for text in self.chat_capture.take().unwrap_or_default() {
-                    self.console_reply(text);
-                }
-                // ServerPlayer.onEffectAdded and onEffectUpdated send an effect
-                // the command gave as it was given: vanilla's console runs after
-                // the players' tick (`DedicatedServer.tickConnection`), so the
-                // next tick is the first to count it down. A player's own
-                // commands sync theirs the same way (`run_guest_command`).
-                if let Some(h) = self.lan.as_mut() {
-                    h.hub.sync_all_effects();
-                }
+            _ => self.console_run_line(line),
+        }
+    }
+
+    /// A console line the dedicated-only commands above did not take: the game's dispatcher, captured for the
+    /// console.
+    pub(in crate::game) fn console_run_line(&mut self, line: &str) {
+        self.chat_capture = Some(Vec::new());
+        self.regions.routed_away = false;
+        // A command a native mod registered goes to the mods first,
+        // looked up by the same first word `console_command` read.
+        let ok = self.perform_native_console_command(line.trim())
+            || self.as_console_in_overworld(|g| g.run_command(line));
+        let lines = self.chat_capture.take().unwrap_or_default();
+        let scattered = self.take_scattered();
+        let routed = std::mem::take(&mut self.regions.routed_away);
+        if scattered.is_empty() {
+            for text in lines {
+                self.console_reply(text);
             }
+        } else {
+            // Also sent to other regions: told once they answered (`hold_console_scatter`).
+            self.regions.console_scattered =
+                Some((scattered, crate::game::region_tasks::Outcome {
+                    ok: ok && !routed,
+                    lines,
+                    ..Default::default()
+                }));
+        }
+        // ServerPlayer.onEffectAdded and onEffectUpdated send an effect
+        // the command gave as it was given: vanilla's console runs after
+        // the players' tick (`DedicatedServer.tickConnection`), so the
+        // next tick is the first to count it down. A player's own
+        // commands sync theirs the same way (`run_guest_command`).
+        if let Some(h) = self.lan.as_mut() {
+            h.hub.sync_all_effects();
         }
     }
 
@@ -2526,10 +2581,12 @@ impl Game<'_> {
             let parse = dispatcher.parse(line, &g.ui.registries);
             match parse.executable() {
                 Ok((ctx, _)) => match ctx.get("message") {
-                    Some(horizon_client::command::Arg::Str(s)) => {
-                        Ok(g.expand_selectors(s).plain())
-                    }
-                    _ => Ok(line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")),
+                    Some(horizon_client::command::Arg::Str(s)) => Ok(g.expand_selectors(s).plain()),
+                    _ => Ok(line
+                        .split_whitespace()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join(" ")),
                 },
                 Err(e) => {
                     g.chat_capture = Some(Vec::new());
@@ -2699,18 +2756,30 @@ impl Game<'_> {
             if !(l.enforce_whitelist && l.use_whitelist) {
                 return;
             }
-            host.hub
+            let listed = |id: u128, name: &str| {
+                l.white.contains(&NameAndId {
+                    id,
+                    name: name.to_owned(),
+                })
+            };
+            let mut unlisted: Vec<u128> = host
+                .hub
                 .guests
                 .iter()
-                .filter(|g| {
-                    g.participates_online()
-                        && !l.white.contains(&NameAndId {
-                            id: g.uuid,
-                            name: g.name.clone(),
-                        })
-                })
+                .filter(|g| g.participates_online() && !listed(g.uuid, &g.name))
                 .map(|g| g.uuid)
-                .collect()
+                .collect();
+            // And those another region holds (`kick_uuid` sends the kick there).
+            unlisted.extend(
+                host.hub
+                    .lan
+                    .shared
+                    .roster_others(|c| host.hub.guest(c).is_some())
+                    .into_iter()
+                    .filter(|e| !listed(e.uuid, e.info.name.as_deref().unwrap_or_default()))
+                    .map(|e| e.uuid),
+            );
+            unlisted
         };
         for uuid in unlisted {
             self.kick_uuid(
@@ -2718,6 +2787,8 @@ impl Game<'_> {
                 translatable("multiplayer.disconnect.not_whitelisted", &[]),
             );
         }
+        // The players of the other regions are checked against the whitelist too.
+        self.server_lists_changed();
     }
 
     /// The anticheat bans a player (`HostEvent::Ban`): `banned-players.json` gets it as `/ban` adds it,
@@ -2767,7 +2838,16 @@ impl Game<'_> {
         events::record("ban", name, uuid, serde_json::json!({ "reason": reason }));
     }
 
+    /// Kicks the player `uuid` wherever the server holds them: here, or in the region that holds them, which a
+    /// task asks at its next tick (region_players.rs).
     pub(super) fn kick_uuid(&mut self, uuid: u128, reason: Tag) {
+        if !self.kick_uuid_here(uuid, reason.clone()) {
+            self.kick_away(uuid, reason);
+        }
+    }
+
+    /// Kicks the player `uuid` if this game holds them; whether it does.
+    pub(super) fn kick_uuid_here(&mut self, uuid: u128, reason: Tag) -> bool {
         let conns: Vec<u32> = self.lan.as_ref().map_or_else(Vec::new, |h| {
             h.hub
                 .guests
@@ -2776,9 +2856,60 @@ impl Game<'_> {
                 .map(|g| g.conn)
                 .collect()
         });
+        let found = !conns.is_empty();
         for conn in conns {
             self.kick_conn(conn, reason.clone());
         }
+        found
+    }
+
+    /// The guests of this game a ban names now are sent away: the lists changed in another region or on the
+    /// server's thread (`/ban`, `/ban-ip`, the management API), which reach every region (region_players.rs).
+    pub(super) fn kick_banned_players(&mut self, lists: &Arc<Mutex<Lists>>) {
+        let gone: Vec<(u128, Tag)> = {
+            let l = lists.lock().unwrap();
+            let Some(host) = self.lan.as_ref() else {
+                return;
+            };
+            let entries = l.ip_bans.entries();
+            host.hub
+                .guests
+                .iter()
+                .filter(|g| g.participates_online())
+                .filter_map(|g| {
+                    let user = NameAndId {
+                        id: g.uuid,
+                        name: g.name.clone(),
+                    };
+                    if l.bans.contains(&user) {
+                        return Some((g.uuid, translatable("multiplayer.disconnect.banned", &[])));
+                    }
+                    ip_ban_key(entries.iter().map(|e| e.user.as_str()), g.address.ip())
+                        .is_some()
+                        .then(|| {
+                            (
+                                g.uuid,
+                                translatable("multiplayer.disconnect.ip_banned", &[]),
+                            )
+                        })
+                })
+                .collect()
+        };
+        for (uuid, reason) in gone {
+            self.kick_uuid_here(uuid, reason);
+        }
+    }
+
+    /// Whether the player `uuid` is online in another hub than this game's (a region holds them).
+    pub(super) fn away_player(&self, uuid: u128) -> bool {
+        self.lan.as_ref().is_some_and(|h| {
+            h.hub
+                .lan
+                .shared
+                .roster_others(|c| h.hub.guest(c).is_some())
+                .iter()
+                .any(|e| e.uuid == uuid)
+        })
     }
 
     /// `Hub::kick`, with the server's `kick` event recorded. Whether it started the guest's
@@ -2830,6 +2961,12 @@ impl Game<'_> {
         self.native_lifecycle.begin_close();
         self.native_configs_server_stop();
         log("INFO", "Stopping server");
+        // Each resident region stops on its own game, with none brought home: its players leave, are saved and
+        // sent away there, and its part of the level is written (region_saves.rs). The leave, saves and kicks below
+        // are for the players the server's own game holds.
+        if !crashed {
+            self.stop_regions();
+        }
         self.native_players_leaving();
         log("INFO", "Saving players");
         // PlayerList.removeAll: each player's file, with the vehicle it
@@ -3665,9 +3802,13 @@ mod console_source_tests {
         game.block_ticks
             .add_empty_chunk(ChunkPos::new(0, 0))
             .unwrap();
-        assert_eq!(game.console_say_message("say hello"), Ok("hello".to_owned()));
         assert_eq!(
-            game.console_say_message("say hello @s").map(|m| m.trim_end().to_owned()),
+            game.console_say_message("say hello"),
+            Ok("hello".to_owned())
+        );
+        assert_eq!(
+            game.console_say_message("say hello @s")
+                .map(|m| m.trim_end().to_owned()),
             Ok("hello".to_owned())
         );
         let (ok, _) = console(&mut game, "summon pig 0 80 0 {NoAI:1b}");

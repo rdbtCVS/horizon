@@ -47,6 +47,10 @@ impl Game<'_> {
         while let Some(request) = self.control.as_ref().and_then(|c| c.try_recv()) {
             // A `console stop` just before stops this server for the next request too.
             self.note_stopping(state.lists.lock().unwrap().stop);
+            // No request brings a region home. The console's and RCON's lines run as the console's do
+            // (region_scatter.rs); `server-status`, asked every second by the supervisor, reads the regions' last
+            // reports (`away_status_players`); the management API's kicks and permission changes reach a player
+            // in a region as a task there.
             let reply = match request.line.trim().split_once(' ') {
                 _ if request.line.trim() == "server-status" => self.server_status(state),
                 _ if request.line.trim() == "server-mods" => server_mods(),
@@ -60,6 +64,9 @@ impl Game<'_> {
                 Some(("management", rest)) => self.management(state, rest),
                 // A proxy moving a player here or away (transfer.rs, lan/arrivals.rs).
                 Some((verb, rest)) if verb.starts_with("player-") => {
+                    if self.forward_player_request(verb, rest, &request.reply) {
+                        continue;
+                    }
                     self.player_request(verb, rest)
                 }
                 Some(("console", line)) => {
@@ -71,6 +78,10 @@ impl Game<'_> {
                                 .map_or(l.clone(), str::to_owned)
                         })
                         .collect();
+                    // Also run in other regions: the reply waits for them.
+                    if self.hold_console_scatter(output.clone(), Some(request.reply.clone())) {
+                        continue;
+                    }
                     json!({ "output": output })
                 }
                 // An RCON command: run as the console, with the `Rcon` source, whose feedback the
@@ -83,6 +94,9 @@ impl Game<'_> {
                                 .map_or(l.clone(), str::to_owned)
                         })
                         .collect();
+                    if self.hold_console_scatter(output.clone(), Some(request.reply.clone())) {
+                        continue;
+                    }
                     json!({ "output": output })
                 }
                 _ => json!({ "error": format!("unknown request {:?}", request.line) }),
@@ -94,20 +108,22 @@ impl Game<'_> {
     /// Each level's loaded chunks and entities (players and block entities apart), the level in place
     /// first: what the Prometheus text reports by dimension.
     fn status_levels(&self) -> Value {
+        let (lent_chunks, lent_entities) = self.resident_totals(self.dim);
         let mut levels = vec![json!({
             "dimension": self.dim.id(),
-            "chunks": self.world.chunks.len(),
-            "entities": self.entity_count(),
+            "chunks": self.world.chunks.len() + lent_chunks,
+            "entities": self.entity_count() + lent_entities,
         })];
         for dim in self.levels.parked_dims() {
             if let (Some(world), Some(entities)) = (
                 self.levels.parked_world(dim),
                 self.levels.parked_entity_count(dim),
             ) {
+                let (lent_chunks, lent_entities) = self.resident_totals(dim);
                 levels.push(json!({
                     "dimension": dim.id(),
-                    "chunks": world.chunks.len(),
-                    "entities": entities,
+                    "chunks": world.chunks.len() + lent_chunks,
+                    "entities": entities + lent_entities,
                 }));
             }
         }
@@ -116,7 +132,7 @@ impl Game<'_> {
 
     /// The entities of the level in place: mobs, items, orbs, projectiles, vehicles, falling blocks,
     /// hangings, armor stands, cushions, tridents, rockets and primed TNT.
-    fn entity_count(&self) -> usize {
+    pub(in crate::game) fn entity_count(&self) -> usize {
         self.mobs.iter().filter(|m| !m.removed).count()
             + self.dropped.len()
             + self.orbs.len()
@@ -160,6 +176,17 @@ impl Game<'_> {
                 .collect();
             (players, h.hub.lan.shared.max_players())
         });
+        let mut players: Vec<Value> = players;
+        players.extend(self.away_status_players().map(|p| {
+            player_status(
+                &p.name,
+                p.uuid,
+                &p.address.ip().to_string(),
+                p.latency.load(Ordering::Relaxed),
+                &p.dimension,
+                p.position,
+            )
+        }));
         json!({
             "tps": state.tps(),
             "target_tps": self.clock.rate(),
@@ -171,7 +198,7 @@ impl Game<'_> {
             },
             "players": players,
             "max_players": max_players,
-            "chunks": self.world.chunks.len(),
+            "chunks": self.world.chunks.len() + self.resident_totals(self.dim).0,
             "levels": self.status_levels(),
             "paused": state.paused,
         })

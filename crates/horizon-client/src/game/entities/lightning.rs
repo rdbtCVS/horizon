@@ -809,7 +809,7 @@ impl Game<'_> {
                     if p.fire_ticks == 0
                         && let Err(error) = p.ignite_for_ticks(160)
                     {
-                        g.error = Some(error);
+                        g.error = Some(error.into());
                     }
                 }
                 g.hurt_player_by("minecraft:lightning_bolt", 5.0);
@@ -907,8 +907,8 @@ mod tests {
     use horizon_client::entities::ArmorStand;
     use horizon_client::mobs::{Anim, Brain, Mob, MobType, Part, Species};
     use horizon_core::geometry::Vec3;
-    use mod_api::{self, ServerHost};
     use horizon_core::random::LegacyRandom;
+    use mod_api::{self, ServerHost};
     use std::sync::Arc;
 
     /// `LightningBolt.spawnFire` places nothing, and draws no extra sources,
