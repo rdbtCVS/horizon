@@ -784,14 +784,16 @@ fn run_core_window(mut game: Game<'_>) -> Result<()> {
             if let Some(name) = account.tick(game.title.as_mut()) {
                 game.options.player_name = Some(name.clone());
                 horizon_client::telemetry::note_player(&name);
-                if downloads.is_none() {
+                if horizon_client::auth::current().is_none() {
+                    downloads = None;
+                } else if downloads.is_none() {
                     downloads = crate::entry::uwp::download::start();
                 }
             }
             if let Some(status) = downloads
                 .as_ref()
                 .filter(|_| game.title.is_some())
-                .and_then(|downloads| downloads.try_iter().last())
+                .and_then(|downloads| downloads.progress.try_iter().last())
             {
                 let toast = horizon_client::toasts::SystemToast::new(
                     horizon_client::text::Text::literal(status),

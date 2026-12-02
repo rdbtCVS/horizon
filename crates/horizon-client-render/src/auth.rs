@@ -153,6 +153,11 @@ pub fn set_current(session: AuthSession) {
     }
 }
 
+#[cfg(all(windows, target_vendor = "uwp"))]
+pub fn clear_current() {
+    *CURRENT.lock().unwrap() = None;
+}
+
 pub fn current() -> Option<Arc<AuthSession>> {
     #[cfg(not(all(windows, target_vendor = "uwp")))]
     return CURRENT.get().cloned();

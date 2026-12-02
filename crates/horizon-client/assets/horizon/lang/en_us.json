@@ -1,10 +1,12 @@
 {
   "horizon.uwp.account.sign_in": "Java Sign-In",
+  "horizon.uwp.account.offline": "Offline Account",
+  "horizon.uwp.account.offline_ready": "Playing offline as %s",
   "horizon.uwp.account.checking": "Checking Java sign-in…",
   "horizon.uwp.account.missing": "Sign in to download Minecraft and join online servers.",
   "horizon.uwp.account.invalid": "The Java session is invalid. Sign in again.",
   "horizon.uwp.account.expired": "The Java sign-in expired. Sign in again.",
-  "horizon.uwp.account.configuration": "Microsoft sign-in is unavailable in this build.",
+  "horizon.uwp.account.configuration": "Microsoft sign-in requires HORIZON_MSA_CLIENT_ID in this build.",
   "horizon.uwp.account.network": "Could not reach the sign-in service. Check your connection.",
   "horizon.uwp.account.denied": "Microsoft or Minecraft refused the sign-in.",
   "horizon.uwp.account.ownership": "This account does not own Minecraft: Java Edition.",

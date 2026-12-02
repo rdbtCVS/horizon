@@ -2,7 +2,11 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender},
+};
 
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -22,7 +26,18 @@ const VERSION_LIST: &str = "https://piston-meta.mojang.com/mc/game/version_manif
 const VERSION: &str = horizon_core::version::VERSION_ID;
 const CHUNK: usize = 64 * 1024;
 
-pub(crate) fn start() -> Option<Receiver<String>> {
+pub(crate) struct Download {
+    pub progress: Receiver<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn start() -> Option<Download> {
     let account = horizon_client::auth::current()?;
     let root = super::super::local_folder()
         .map_err(|error| {
@@ -31,14 +46,24 @@ pub(crate) fn start() -> Option<Receiver<String>> {
         .ok()?
         .join("minecraft");
     let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
     match std::thread::Builder::new()
         .name("mojang-download".into())
         .spawn(move || {
+            // A new account can sign in while the old worker is finishing a file.
+            static CACHE: Mutex<()> = Mutex::new(());
+            let _cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+            if worker_cancelled.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx.send(format!(
                 "Checking Minecraft {VERSION} ownership and metadata…"
             ));
-            let final_status = match download(&root, account.access_token(), &tx) {
+            let final_status = match download(&root, account.access_token(), &tx, &worker_cancelled)
+            {
                 Ok(()) => format!("Minecraft {VERSION} download complete"),
+                Err(_) if worker_cancelled.load(Ordering::Relaxed) => return,
                 Err(error) => {
                     log::warn!("Mojang download: {error}");
                     "Minecraft download interrupted. Restart to retry.".into()
@@ -46,7 +71,10 @@ pub(crate) fn start() -> Option<Receiver<String>> {
             };
             let _ = tx.send(final_status);
         }) {
-        Ok(_) => Some(rx),
+        Ok(_) => Some(Download {
+            progress: rx,
+            cancelled,
+        }),
         Err(error) => {
             log::warn!("Starting Mojang download: {error}");
             None
@@ -54,7 +82,18 @@ pub(crate) fn start() -> Option<Receiver<String>> {
     }
 }
 
-fn download(root: &Path, token: &str, progress: &Sender<String>) -> Result<()> {
+fn download(
+    root: &Path,
+    token: &str,
+    progress: &Sender<String>,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let check_cancelled = || -> Result<()> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Mojang download cancelled".into());
+        }
+        Ok(())
+    };
     // Each successful initialization is balanced on this worker, after COM objects drop.
     struct Apartment;
     impl Drop for Apartment {
@@ -159,10 +198,12 @@ fn download(root: &Path, token: &str, progress: &Sender<String>) -> Result<()> {
             ));
         }
     };
+    check_cancelled()?;
     progress.send(format!("Minecraft {VERSION} · 0/{total} files verified"))?;
     artifact(&http, &versions.join(format!("{VERSION}.jar")), client)?;
     completed();
     for library in libraries {
+        check_cancelled()?;
         let path = root
             .join("libraries")
             .join(relative(field(library, "path")?)?);
@@ -170,6 +211,7 @@ fn download(root: &Path, token: &str, progress: &Sender<String>) -> Result<()> {
         completed();
     }
     for object in objects.values() {
+        check_cancelled()?;
         let hash = field(object, "hash")?;
         check_hash(hash)?;
         let prefix = &hash[..2];

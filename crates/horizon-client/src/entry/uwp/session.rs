@@ -34,10 +34,14 @@ const SCOPE: &str = "XboxLive.signin offline_access";
 const MINECRAFT: &str = "https://api.minecraftservices.com";
 const RENEW_BEFORE: u64 = 300;
 
-thread_local! { static SIGN_IN: Cell<bool> = const { Cell::new(false) }; }
+thread_local! { static REQUEST: Cell<Option<Work>> = const { Cell::new(None) }; }
 
 pub(crate) fn request_sign_in() {
-    SIGN_IN.set(true);
+    REQUEST.set(Some(Work::SignIn));
+}
+
+pub(crate) fn request_offline() {
+    REQUEST.set(Some(Work::Offline));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -76,11 +80,17 @@ enum Work {
     Initial,
     Refresh,
     SignIn,
+    Offline,
 }
 
 enum Event {
     Code { uri: String, code: String },
-    Complete(Result<SignedIn>),
+    Complete(Result<Account>),
+}
+
+enum Account {
+    Online(SignedIn),
+    Offline(String),
 }
 
 struct SignedIn {
@@ -94,6 +104,7 @@ pub(crate) struct Controller {
     refresh_at: Option<u64>,
     status: Vec<String>,
     had_session: bool,
+    offline: bool,
 }
 
 impl Controller {
@@ -103,6 +114,7 @@ impl Controller {
             refresh_at: None,
             status: Vec::new(),
             had_session: false,
+            offline: false,
         };
         controller.start(Work::Initial);
         controller
@@ -152,7 +164,22 @@ impl Controller {
             Some(Event::Complete(result)) => {
                 self.work = None;
                 match result {
-                    Ok(signed) => {
+                    Ok(Account::Offline(player)) => {
+                        self.refresh_at = None;
+                        self.had_session = false;
+                        self.offline = true;
+                        horizon_client::auth::clear_current();
+                        self.status = vec![
+                            Text::translate(
+                                "horizon.uwp.account.offline_ready",
+                                &[Text::literal(player.clone())],
+                            )
+                            .plain(),
+                        ];
+                        name = Some(player);
+                    }
+                    Ok(Account::Online(signed)) => {
+                        self.offline = false;
                         self.refresh_at = signed.refresh_at;
                         self.status = vec![
                             Text::translate(
@@ -187,18 +214,25 @@ impl Controller {
                 self.status = vec![lang::get(Failure::Expired.key())];
             }
         }
-        let requested = SIGN_IN.replace(false);
+        let requested = REQUEST.take();
         if self.work.is_none() {
-            if requested && !current {
-                self.refresh_at = None;
-                self.start(Work::SignIn);
+            if let Some(work) = requested {
+                if matches!(work, Work::SignIn) && client_id().is_none() {
+                    self.status = vec![lang::get(Failure::Configuration.key())];
+                } else {
+                    self.start(work);
+                }
             } else if self.refresh_at.is_some_and(|at| at <= now()) {
                 self.refresh_at = Some(now() + 60);
                 self.start(Work::Refresh);
             }
         }
         if let Some(title) = title {
-            title.uwp_sign_in(self.work.is_none() && !current, &self.status);
+            title.uwp_sign_in(
+                self.work.is_none() && !current,
+                self.work.is_none() && !self.offline,
+                &self.status,
+            );
         }
         name
     }
@@ -210,7 +244,11 @@ struct Saved {
     uuid: String,
 }
 
-fn run(work: Work, out: &Sender<Event>) -> Result<SignedIn> {
+fn client_id() -> Option<&'static str> {
+    CLIENT_ID.map(str::trim).filter(|id| !id.is_empty())
+}
+
+fn run(work: Work, out: &Sender<Event>) -> Result<Account> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -221,12 +259,28 @@ fn run(work: Work, out: &Sender<Event>) -> Result<SignedIn> {
     // SAFETY: the worker owns this thread and balances successful initialization on drop.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| Failure::Network)?;
     let _apartment = Apartment;
+    if matches!(work, Work::Initial)
+        && let Some(name) = read_offline()?
+    {
+        return Ok(Account::Offline(name));
+    }
+    if matches!(work, Work::Offline) {
+        let name =
+            horizon_client::offline_name::load_or_create(&horizon_client::logging::player_dir());
+        write_session(&json!({
+            "user_type": "offline",
+            "name": name,
+            "uuid": format!("{:032x}", horizon_protocol::crypto::offline_uuid(&name)),
+            "access_token": "",
+        }))?;
+        return Ok(Account::Offline(name));
+    }
     let http = client().map_err(|_| Failure::Network)?;
-    let id = CLIENT_ID.map(str::trim).filter(|id| !id.is_empty());
+    let id = client_id();
     let mut imported = Failure::Missing;
     if matches!(work, Work::Initial) {
         match import(&http) {
-            Ok(session) => return Ok(session),
+            Ok(session) => return Ok(Account::Online(session)),
             Err(failure) => imported = failure,
         }
     }
@@ -291,11 +345,11 @@ fn run(work: Work, out: &Sender<Event>) -> Result<SignedIn> {
         .as_ref()
         .is_ok_and(|vault| save(vault, id, &tokens.refresh, uuid).is_ok());
     let session = publish(&body)?;
-    Ok(SignedIn {
+    Ok(Account::Online(SignedIn {
         session,
         refresh_at: saved_credential.then(|| expires_at.saturating_sub(RENEW_BEFORE)),
         saved_credential,
-    })
+    }))
 }
 
 fn now() -> u64 {
@@ -345,7 +399,43 @@ fn import(http: &HttpClient) -> Result<SignedIn> {
     })
 }
 
-fn publish(body: &Value) -> Result<AuthSession> {
+// A local profile persists across launches. Only the transient Microsoft
+// session goes through AuthSession::load and its one-time consumption.
+fn read_offline() -> Result<Option<String>> {
+    let path = super::super::local_folder()
+        .map_err(|_| Failure::Storage)?
+        .join(FILE);
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Failure::Storage),
+    };
+    if metadata.len() > 32 * 1024 {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(|_| Failure::Storage)?;
+    let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(None);
+    };
+    if body["user_type"] != "offline" {
+        return Ok(None);
+    }
+    let name = required(&body, "name")?;
+    if !horizon_client::offline_name::is_valid(name) || body["access_token"] != "" {
+        return Err(Failure::Invalid);
+    }
+    // The name is editable. Always derive the identity from it instead of
+    // accepting a UUID supplied in the file.
+    let uuid = format!("{:032x}", horizon_protocol::crypto::offline_uuid(name));
+    if body["uuid"] != uuid {
+        write_session(&json!({
+            "user_type": "offline", "name": name, "uuid": uuid, "access_token": "",
+        }))?;
+    }
+    Ok(Some(name.to_owned()))
+}
+
+fn write_session(body: &Value) -> Result<()> {
     let folder = ApplicationData::Current()
         .and_then(|data| data.LocalFolder())
         .map_err(|_| Failure::Storage)?;
@@ -364,6 +454,11 @@ fn publish(body: &Value) -> Result<AuthSession> {
             .and_then(|op| op.join());
         return Err(Failure::Storage);
     }
+    Ok(())
+}
+
+fn publish(body: &Value) -> Result<AuthSession> {
+    write_session(body)?;
     let path = super::super::local_folder()
         .map_err(|_| Failure::Storage)?
         .join(FILE);

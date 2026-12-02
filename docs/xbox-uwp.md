@@ -34,6 +34,14 @@ O JSON atualizado difere do JSON principal fixado em `assetIndex`, `arguments` e
 - O transporte de descoberta de serviços Minecraft, o POST de entrada em servidores Java e o login Microsoft no Xbox usam WinRT HTTP.
 - A descoberta LAN usa UDP multicast e tenta restabelecer o socket no UWP após falha da interface. A hospedagem mantém o listener TCP e reabre o socket de anúncios LAN quando o envio falha. Teste descoberta, hospedagem e reconexão após mudar de rede no console.
 
+### Conta Offline
+
+No menu principal do Xbox, selecione **Offline Account** para jogar em mundos locais ou na LAN. O build aceita `HORIZON_MSA_CLIENT_ID` ausente ou vazio. Nesse caso, **Java Sign-In** informa que o ID precisa ser configurado para login Microsoft.
+
+A conta offline usa o nome local persistente do Horizon e deriva o UUID Java v3 de `OfflinePlayer:<nome>`. O jogo grava o perfil em `LocalFolder/launch-session.json` com `user_type` igual a `offline` e `access_token` vazio. Com o jogo fechado, você pode editar o campo `name` nesse arquivo. O jogo recalcula o UUID ao abrir. Mudar de nome também muda a identidade usada nos mundos e na LAN.
+
+A opção fica selecionada na próxima abertura e pula o cofre e as verificações online. Use **Java Sign-In** no menu para voltar à conta Microsoft quando houver um ID configurado. O downloader oficial e servidores Java em modo online exigem uma sessão Microsoft válida. O jogo offline carrega os recursos preparados que já estão no pacote.
+
 ### Entrar com uma conta Java no Xbox
 
 1. Na compilação, configure `HORIZON_MSA_CLIENT_ID` com o ID público do aplicativo Microsoft Entra ID autorizado para o fluxo de código de dispositivo e aprovado para acesso às APIs do Minecraft. Use a mesma configuração descrita para o launcher. [Registro e aprovação do aplicativo](microsoft-account.md)
@@ -83,7 +91,7 @@ O grafo UWP mantém `ureq 2.12.1 → rustls 0.23.46 → ring 0.17.14` para camin
 
 O `ring` publicado no Cargo usa objetos assembly pré-gerados para Windows x64 e o `cc` compila o código C e arquiva os objetos com as ferramentas MSVC. Essa etapa não exige NASM ou Perl. No Linux, `cargo check` para UWP parou nesse script por falta de `lib.exe`. Se ocorrer no Windows, reabra o ambiente x64 e confira o executável encontrado e os overrides `CC` e `AR`. Mantenha o backend TLS e as features do desktop para reproduzir o grafo verificado.
 
-Defina o ID público do aplicativo aprovado antes do build. Confirme que o comando termina com sucesso antes de usar o executável no staging.
+Para habilitar o login Microsoft, defina o ID público do aplicativo aprovado antes do build. Pule a atribuição abaixo para compilar apenas com a opção offline disponível. Confirme que o comando termina com sucesso antes de usar o executável no staging.
 
 ```powershell
 $env:HORIZON_MSA_CLIENT_ID = "<ID público do aplicativo Microsoft aprovado>"
@@ -117,6 +125,7 @@ No Xbox em Dev Mode, use a URL de Remote Access exibida no Dev Home. No Xbox Dev
 - Ativar pelo Dev Home, confirmar o primeiro frame e verificar o acesso aos recursos do pacote e a persistência dos saves em `LocalFolder`.
 - Alternar foco, suspender e retomar durante o menu e durante um mundo. Suspender também durante o carregamento de um mundo. Reabrir o save e confirmar gravação, retomada de áudio e recuperação do dispositivo.
 - Testar 720p, 1080p e 4K, incluindo redimensionamento entre frames e uso prolongado de buffers de terreno, HUD, índices e uniforms com a validação de GPU ligada.
+- Compilar sem o ID de cliente, selecionar **Offline Account**, testar singleplayer e LAN e reiniciar para conferir a persistência do perfil.
 - Entrar por código de dispositivo, reiniciar com o cofre preenchido e testar renovação, sessão expirada ou revogada e arquivo transitório inválido. Confirmar que o menu e o modo local continuam responsivos.
 - Interromper o downloader, restaurar a rede, validar SHA-1 e tamanho e confirmar que arquivos íntegros são reutilizados.
 - Conectar e desconectar Gamepad, teclado e mouse. Testar navegação, digitação, modificadores, rolagem, movimento e ações durante o jogo.
