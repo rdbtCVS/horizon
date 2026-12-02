@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 mod bundle;
 pub mod container_items;
+pub mod max_stack;
 pub use container_items::fits_inside_container_items;
 mod click;
 mod storage;
@@ -1595,7 +1596,7 @@ impl Menu {
     // ---- item helpers ----
 
     fn max_stack(env: &Env, stack: &ItemStack) -> u32 {
-        item_max_stack(env.items, stack)
+        item_max_stack(Some(env.loop_context), env.items, stack)
     }
 
     fn damageable(env: &Env, stack: &ItemStack) -> bool {
@@ -1604,7 +1605,7 @@ impl Menu {
 
     /// `ItemStack.isStackable`.
     fn stackable(env: &Env, stack: &ItemStack) -> bool {
-        stackable(env.items, stack)
+        stackable(Some(env.loop_context), env.items, stack)
     }
 
     fn is_bucket(stack: &ItemStack) -> bool {
@@ -2171,6 +2172,7 @@ impl Menu {
         slot_with_space(
             &self.state.containers[PLAYER],
             self.state.selected,
+            Some(env.loop_context),
             env.items,
             stack,
         )
@@ -2183,6 +2185,7 @@ impl Menu {
             &mut self.state.containers[PLAYER],
             self.state.selected,
             self.state.creative,
+            Some(env.loop_context),
             env.items,
             stack,
         )
@@ -2191,7 +2194,11 @@ impl Menu {
 
 /// `ItemStack.getMaxStackSize`: the stack's component, else the item's; a removed
 /// component (`!minecraft:max_stack_size`) uses vanilla's fallback of one.
-pub fn item_max_stack(items: &Items, stack: &ItemStack) -> u32 {
+/// `context` is the loop context a native mod's `item_stack_max_stack_size` hook
+/// runs with; `None` (the server side, or a caller with no menu) keeps vanilla's
+/// answer. Every path that merges or fits stacks asks here, so one hook call covers
+/// them all.
+pub fn item_max_stack(context: Option<&LoopContext>, items: &Items, stack: &ItemStack) -> u32 {
     let patched = stack.data().and_then(|d| {
         if d.other("!minecraft:max_stack_size").is_some() {
             return Some(1);
@@ -2201,12 +2208,16 @@ pub fn item_max_stack(items: &Items, stack: &ItemStack) -> u32 {
             _ => None,
         }
     });
-    patched.unwrap_or_else(|| items.get(&stack.item).map_or(64, |i| i.max_stack))
+    let mut max = patched.unwrap_or_else(|| items.get(&stack.item).map_or(64, |i| i.max_stack));
+    if let Some(context) = context {
+        crate::native_client_hooks::max_stack_size(context, stack, &mut max);
+    }
+    max.clamp(1, 99)
 }
 
 /// Whether a stack can merge in the player's inventory.
-fn stackable(items: &Items, stack: &ItemStack) -> bool {
-    item_max_stack(items, stack) > 1
+fn stackable(context: Option<&LoopContext>, items: &Items, stack: &ItemStack) -> bool {
+    item_max_stack(context, items, stack) > 1
         && !(stack.damage > 0 && items.get(&stack.item).is_some_and(|i| i.max_damage > 0))
 }
 
@@ -2214,14 +2225,15 @@ fn stackable(items: &Items, stack: &ItemStack) -> bool {
 fn slot_with_space(
     inventory: &[Option<ItemStack>],
     selected: usize,
+    context: Option<&LoopContext>,
     items: &Items,
     stack: &ItemStack,
 ) -> Option<usize> {
     [selected, OFFHAND].into_iter().chain(0..36).find(|&i| {
         inventory[i].as_ref().is_some_and(|have| {
             have.same_item_same_components(stack)
-                && stackable(items, have)
-                && have.count < item_max_stack(items, have)
+                && stackable(context, items, have)
+                && have.count < item_max_stack(context, items, have)
         })
     })
 }
@@ -2231,6 +2243,7 @@ pub(crate) fn inventory_add(
     inventory: &mut [Option<ItemStack>],
     selected: usize,
     creative: bool,
+    context: Option<&LoopContext>,
     items: &Items,
     stack: &mut ItemStack,
 ) -> bool {
@@ -2251,7 +2264,7 @@ pub(crate) fn inventory_add(
     }
     loop {
         let last = stack.count;
-        let slot = slot_with_space(inventory, selected, items, stack)
+        let slot = slot_with_space(inventory, selected, context, items, stack)
             .or_else(|| inventory[..36].iter().position(Option::is_none));
         if let Some(slot) = slot {
             let cell = inventory[slot].get_or_insert_with(|| {
@@ -2261,7 +2274,7 @@ pub(crate) fn inventory_add(
             });
             let add = stack
                 .count
-                .min(item_max_stack(items, cell).saturating_sub(cell.count));
+                .min(item_max_stack(context, items, cell).saturating_sub(cell.count));
             cell.count += add;
             stack.count -= add;
         }
@@ -3211,6 +3224,7 @@ pub(crate) mod tests {
                 &mut inventory,
                 0,
                 false,
+                None,
                 &items,
                 &mut stack
             ));
