@@ -36,8 +36,47 @@ impl Game<'_> {
             self.hotbar_presses.clear();
             return;
         }
-        let (attack, use_item) = (self.left, self.right);
-        input.tick(&mut RemoteInputWorld(self), attack, use_item);
+        // The remote client's handleKeybinds path (integrated and dedicated
+        // servers): offer the same replaceable click input as the local hand.
+        let (attack, use_item) = (
+            self.mouse_held()[0] || self.left,
+            self.mouse_held()[1] || self.right,
+        );
+        let [attack_clicks, use_clicks, _] = input.queued();
+        let vanilla = mod_api::ClickInput {
+            miss_time: self.clicks.miss_time,
+            right_click_delay: self.clicks.right_click_delay,
+            use_delay: self.use_delay,
+            attack_clicks,
+            use_clicks,
+            attack_down: attack,
+            use_down: use_item,
+        };
+        let mut replacement = None;
+        self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+            held_repeat: false,
+            vanilla,
+            input: &mut replacement,
+        });
+        let adjusted = replacement.unwrap_or(vanilla);
+        if replacement.is_some() {
+            self.clicks.miss_time = adjusted.miss_time;
+            self.clicks.right_click_delay = adjusted.right_click_delay;
+            self.use_delay = adjusted.use_delay;
+            input.set_queued(
+                horizon_client::interaction_input::Button::Attack,
+                adjusted.attack_clicks,
+            );
+            input.set_queued(
+                horizon_client::interaction_input::Button::Use,
+                adjusted.use_clicks,
+            );
+        }
+        input.tick(
+            &mut RemoteInputWorld(self),
+            adjusted.attack_down,
+            adjusted.use_down,
+        );
         // Minecraft.tick counts `missTime` down after `handleKeybinds`, so a miss's 10
         // ticks start after this tick's attack.
         if self.clicks.miss_time > 0 {

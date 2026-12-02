@@ -4763,8 +4763,31 @@ impl Game<'_> {
         span("publish_boss_bars", || self.publish_boss_bars());
         // Minecraft.handleKeybinds: held use repeats only while no item is in
         // use (a raised shield or a drawn bow places and uses nothing).
+        // A native mod may inspect or replace the held buttons and the use
+        // delay before the repeat is decided (`client_click_input`).
+        let mut use_down = self.mouse_held()[1] || self.right;
+        if window {
+            let vanilla = mod_api::ClickInput {
+                miss_time: self.clicks.miss_time,
+                right_click_delay: self.clicks.right_click_delay,
+                use_delay: self.use_delay,
+                attack_clicks: 0,
+                use_clicks: 0,
+                attack_down: self.mouse_held()[0] || self.left,
+                use_down,
+            };
+            let mut input = None;
+            self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+                held_repeat: true,
+                vanilla,
+                input: &mut input,
+            });
+            let input = input.unwrap_or(vanilla);
+            use_down = input.use_down;
+            self.use_delay = input.use_delay;
+        }
         if window
-            && self.right
+            && use_down
             && self.use_delay == 0
             && self.using.is_none()
             && self.screen == Screen::Playing

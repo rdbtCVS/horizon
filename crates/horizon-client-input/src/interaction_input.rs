@@ -106,6 +106,15 @@ impl InteractionInput {
             clicks.merge(added);
         }
     }
+    /// Queued clicks in [`Button`] order, before this tick's per-button bound.
+    pub fn queued(&self) -> [u32; 3] {
+        self.clicks.map(|clicks| clicks.count())
+    }
+    /// Replace one button's queued count after a native input override, with
+    /// the same maximum and refusal diagnostic as ordinary presses.
+    pub fn set_queued(&mut self, button: Button, count: u32) {
+        self.clicks[button as usize].set_count(count);
+    }
     pub fn tick(&mut self, world: &mut impl InteractionWorld, attack_down: bool, use_down: bool) {
         world.pick_hit_result();
         world.queued_keys();
