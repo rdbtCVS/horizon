@@ -102,8 +102,16 @@ impl Title {
                 .into_iter()
                 .enumerate()
                 {
+                    #[cfg(not(all(windows, target_vendor = "uwp")))]
+                    let x = cx - 46.0 + i as f32 * 24.0;
+                    #[cfg(all(windows, target_vendor = "uwp"))]
+                    let x = if i < 2 {
+                        cx - 150.0 + i as f32 * 24.0
+                    } else {
+                        cx + 106.0 + (i - 2) as f32 * 24.0
+                    };
                     let mut button = b(
-                        cx - 46.0 + i as f32 * 24.0,
+                        x,
                         y + 72.0,
                         20.0,
                         &lang::get_or(key, plain),
@@ -114,6 +122,30 @@ impl Title {
                     button.icon = Some((icon, 15.0));
                     buttons.push(button);
                 }
+                #[cfg(all(windows, target_vendor = "uwp"))]
+                buttons.push(
+                    b(
+                        cx - 100.0,
+                        y + 72.0,
+                        98.0,
+                        &lang::get("horizon.uwp.account.sign_in"),
+                        self.uwp_sign_in_enabled,
+                        10,
+                    )
+                    .identified("xbox-sign-in"),
+                );
+                #[cfg(all(windows, target_vendor = "uwp"))]
+                buttons.push(
+                    b(
+                        cx + 2.0,
+                        y + 72.0,
+                        98.0,
+                        &lang::get("horizon.uwp.account.offline"),
+                        self.uwp_offline_enabled,
+                        11,
+                    )
+                    .identified("xbox-offline"),
+                );
                 buttons
             }
             Mode::Select { worlds, selected } => {

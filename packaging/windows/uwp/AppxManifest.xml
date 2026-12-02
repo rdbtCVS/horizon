@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         IgnorableNamespaces="uap">
+  <Identity Name="Horizon.XboxDev" Publisher="CN=Horizon Xbox Dev"
+            Version="0.1.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Horizon</DisplayName>
+    <PublisherDisplayName>Horizon</PublisherDisplayName>
+    <Logo>Visuals\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Xbox" MinVersion="10.0.19041.0"
+                        MaxVersionTested="10.0.19041.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+  <Applications>
+    <Application Id="Horizon" Executable="horizon-client.exe" EntryPoint="Horizon.App">
+      <uap:VisualElements DisplayName="Horizon" Description="Horizon"
+                          BackgroundColor="transparent"
+                          Square150x150Logo="Visuals\Square150x150Logo.png"
+                          Square44x44Logo="Visuals\Square44x44Logo.png" />
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <Capability Name="privateNetworkClientServer" />
+  </Capabilities>
+</Package>

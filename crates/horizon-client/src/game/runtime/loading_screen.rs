@@ -32,20 +32,25 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         }
         return result;
     }
-    let mut split = split::Split::new(game);
-    let result = EventLoop::new()?.run_app(&mut split);
-    game = split.host;
-    narrator::stop();
-    leave_fullscreen_after(&result, &mut game.settings);
-    let result = result
-        .map_err(Into::into)
-        .and_then(|()| write_report(&game))
-        .and_then(|()| game.error.take().map_or(Ok(()), Err));
-    if game.options.is_client_start() {
-        game.native_client_stopped();
-        game.native_game_shutting_down();
+    #[cfg(target_vendor = "uwp")]
+    return run_core_window(game);
+    #[cfg(not(target_vendor = "uwp"))]
+    {
+        let mut split = split::Split::new(game);
+        let result = EventLoop::new()?.run_app(&mut split);
+        game = split.host;
+        narrator::stop();
+        leave_fullscreen_after(&result, &mut game.settings);
+        let result = result
+            .map_err(Into::into)
+            .and_then(|()| write_report(&game))
+            .and_then(|()| game.error.take().map_or(Ok(()), Err));
+        if game.options.is_client_start() {
+            game.native_client_stopped();
+            game.native_game_shutting_down();
+        }
+        result
     }
-    result
 }
 
 /// The loading screen's state while the worker loads the resources.
@@ -594,4 +599,239 @@ pub(super) fn unclean_start_recovery(settings: &mut Settings) -> bool {
         settings.file.fullscreen_resolution = None;
     }
     unclean
+}
+
+#[cfg(target_vendor = "uwp")]
+fn run_core_window(mut game: Game<'_>) -> Result<()> {
+    use std::cell::Cell;
+
+    struct Loop {
+        exit: Cell<bool>,
+        flow: Cell<ControlFlow>,
+    }
+
+    impl EventLoopCtl for Loop {
+        fn exit(&self) {
+            self.exit.set(true);
+        }
+
+        fn set_control_flow(&self, flow: ControlFlow) {
+            self.flow.set(flow);
+        }
+    }
+
+    use crate::entry::uwp::input::{Input, Reader};
+
+    let host = crate::entry::uwp::host();
+    let reader = Reader::new(&host.window)?;
+    let mut account = crate::entry::uwp::session::Controller::new();
+    let mut downloads = None;
+    let event_loop = Loop {
+        exit: Cell::new(false),
+        flow: Cell::new(ControlFlow::Poll),
+    };
+    let result = (|| -> Result<()> {
+        let mut size = host.size()?;
+        while size.width == 0 || size.height == 0 || host.suspended() {
+            host.pump(true)?;
+            if let Some(deferral) = host.suspend_deferral() {
+                deferral.Complete()?;
+            }
+            if host.closed() {
+                return Ok(());
+            }
+            size = host.size()?;
+        }
+        game.renderer = Some(
+            game.new_renderer(horizon_client::gfx::RenderWindow::CoreWindow {
+                window: host.window.clone(),
+                size,
+            })?,
+        );
+        game.world_renderer_ready = true;
+        game.resize_state = Some(game.resize_state_of(size));
+        game.apply_settings();
+        game.previous = Instant::now();
+        let mut focused = game.focused;
+        let mut suspended = false;
+        let mut reopen_audio = false;
+        while !event_loop.exit.get() && !host.closed() {
+            host.pump(false)?;
+            let deferral = host.suspend_deferral();
+            let suspending = deferral.is_some();
+            if let Some(deferral) = deferral {
+                reopen_audio |= game.audio.suspend_output();
+                if let Some(server) = game.integrated.as_ref().or_else(|| {
+                    game.integrated_starting
+                        .as_ref()
+                        .map(|starting| &starting.handle)
+                }) {
+                    server.save_on_suspend(deferral);
+                } else {
+                    let saved = if game.title.is_none() && game.remote.is_none() {
+                        game.save_game_with(true)
+                    } else {
+                        Ok(())
+                    };
+                    deferral.Complete()?;
+                    if let Err(error) = saved {
+                        log::error!("Saving local world on suspension: {error}");
+                    }
+                }
+            }
+            if host.closed() {
+                break;
+            }
+            let now_suspended = host.suspended();
+            let now_focused = host.focused() && !now_suspended;
+            if focused != now_focused {
+                focused = now_focused;
+                game.handle_window_event_inner(&event_loop, WindowEvent::Focused(focused));
+            }
+            if !now_suspended && (suspended || suspending) {
+                if let Some(server) = game.integrated.as_ref().or_else(|| {
+                    game.integrated_starting
+                        .as_ref()
+                        .map(|starting| &starting.handle)
+                }) {
+                    server.resume_after_suspend();
+                }
+                game.previous = Instant::now();
+                game.audio.resume_output(std::mem::take(&mut reopen_audio));
+            }
+            for input in reader.events.try_iter() {
+                if !now_focused || now_suspended {
+                    continue;
+                }
+                match input {
+                    Input::Window(event) => game.with_user_input(true, |game| {
+                        game.handle_window_event_inner(&event_loop, event);
+                    }),
+                    Input::Position(x, y) if !game.captured => {
+                        let dpi =
+                            windows::Graphics::Display::DisplayInformation::GetForCurrentView()?
+                                .LogicalDpi()?;
+                        game.handle_window_event_inner(
+                            &event_loop,
+                            WindowEvent::CursorMoved {
+                                device_id: winit::event::DeviceId::dummy(),
+                                position: winit::dpi::LogicalPosition::new(x, y)
+                                    .to_physical(f64::from(dpi) / 96.0),
+                            },
+                        );
+                    }
+                    Input::Motion(x, y) if game.captured && !game.pad_radial_captures() => {
+                        game.pad_yield_input(&event_loop);
+                        game.mouse.on_move(0.0, 0.0, x, y, true, true);
+                        game.last_input = Instant::now();
+                    }
+                    Input::Key(key, down, repeat) => {
+                        game.pad_yield_input(&event_loop);
+                        if down {
+                            game.physical_keys.insert(key);
+                        } else {
+                            game.physical_keys.remove(&key);
+                        }
+                        use winit::keyboard::ModifiersState;
+                        let state = [
+                            (
+                                ModifiersState::SHIFT,
+                                KeyCode::ShiftLeft,
+                                KeyCode::ShiftRight,
+                            ),
+                            (
+                                ModifiersState::CONTROL,
+                                KeyCode::ControlLeft,
+                                KeyCode::ControlRight,
+                            ),
+                            (ModifiersState::ALT, KeyCode::AltLeft, KeyCode::AltRight),
+                            (
+                                ModifiersState::SUPER,
+                                KeyCode::SuperLeft,
+                                KeyCode::SuperRight,
+                            ),
+                        ]
+                        .into_iter()
+                        .filter(|(_, left, right)| {
+                            game.physical_keys.contains(left) || game.physical_keys.contains(right)
+                        })
+                        .fold(ModifiersState::empty(), |state, (flag, _, _)| state | flag);
+                        if state != game.modifiers {
+                            game.update_modifiers(state);
+                        }
+                        game.with_user_input(true, |game| -> Result<()> {
+                            game.last_input = Instant::now();
+                            if down
+                                && (game.screen_key_pressed(key, repeat)
+                                    || game.key_focus_key(&event_loop, key))
+                            {
+                                return Ok(());
+                            }
+                            if !down {
+                                game.screen_key_released(key);
+                            }
+                            game.mapped_key_event(key, down, repeat)
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+            suspended = now_suspended;
+            if suspended {
+                std::thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+            if let Some(name) = account.tick(game.title.as_mut()) {
+                game.options.player_name = Some(name.clone());
+                horizon_client::telemetry::note_player(&name);
+                if horizon_client::auth::current().is_none() {
+                    downloads = None;
+                } else if downloads.is_none() {
+                    downloads = crate::entry::uwp::download::start();
+                }
+            }
+            if let Some(status) = downloads
+                .as_ref()
+                .filter(|_| game.title.is_some())
+                .and_then(|downloads| downloads.progress.try_iter().last())
+            {
+                let toast = horizon_client::toasts::SystemToast::new(
+                    horizon_client::text::Text::literal(status),
+                    None,
+                );
+                if let Some(toast) = game.add_system_toast(toast)
+                    && let Some(title) = &mut game.title
+                {
+                    title.apply_toast(toast);
+                }
+            }
+            let next_size = host.size()?;
+            if size != next_size {
+                size = next_size;
+                game.handle_window_event_inner(&event_loop, WindowEvent::Resized(size));
+            }
+            game.idle(&event_loop);
+            if !event_loop.exit.get() && size.width != 0 && size.height != 0 {
+                game.handle_window_event_inner(&event_loop, WindowEvent::RedrawRequested);
+            }
+            if size.width == 0 || size.height == 0 {
+                std::thread::sleep(Duration::from_millis(16));
+            } else if let ControlFlow::WaitUntil(deadline) = event_loop.flow.get() {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(16)),
+                );
+            }
+        }
+        Ok(())
+    })();
+    game.shut_down();
+    narrator::stop();
+    if game.options.is_client_start() {
+        game.native_client_stopped();
+        game.native_game_shutting_down();
+    }
+    result?;
+    game.error.take().map_or(Ok(()), Err)
 }

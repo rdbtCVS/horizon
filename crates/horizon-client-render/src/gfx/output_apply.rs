@@ -563,9 +563,10 @@ impl Renderer {
             self.display_fresh = false;
             self.reading.stop_watching();
             self.follow_reference_80();
-        } else if self.display.is_none() {
-            let (watch, now) =
-                DisplayWatch::new(&self.window, self.surface.as_deref(), &self.adapter);
+        } else if self.display.is_none()
+            && let Some(window) = self.window.desktop()
+        {
+            let (watch, now) = DisplayWatch::new(window, self.surface.as_deref(), &self.adapter);
             self.display = Some(watch);
             self.start_display_reader();
             let offer = offer(self.surface.as_deref(), &self.adapter);

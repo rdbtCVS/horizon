@@ -2360,6 +2360,31 @@ impl Audio {
     pub fn resume(&mut self) {
         self.engine.resume(&mut self.backend);
     }
+
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    pub fn suspend_output(&mut self) -> bool {
+        self.pause();
+        let was_open = self._stream.is_some();
+        #[cfg(feature = "audio")]
+        let was_open = {
+            self.retire_stream_and_take_lost_device();
+            self.device_probe = None;
+            was_open || self.reopen.tries > 0
+        };
+        self.backend.live = false;
+        was_open
+    }
+
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    pub fn resume_output(&mut self, reopen: bool) {
+        #[cfg(feature = "audio")]
+        if reopen {
+            self.reopen_output(false);
+        }
+        #[cfg(not(feature = "audio"))]
+        let _ = reopen;
+        self.resume();
+    }
     /// A client mod's `sound_source_pause` (`SoundEngine::pause_source`): the sounds of one
     /// `SoundSource` index pause, or carry on.
     pub fn pause_source(&mut self, source: usize, paused: bool) {

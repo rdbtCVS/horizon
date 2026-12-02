@@ -9,7 +9,6 @@ use super::{
 #[path = "mesh_shader.rs"]
 pub(super) mod mesh_shader;
 use std::sync::Arc;
-use winit::window::Window;
 
 /// Video memory the allocator shares out in blocks of 4-16 MiB (Vulkan and DirectX 12); a
 /// buffer or texture larger than a block gets a block of exactly its size, which is freed
@@ -185,7 +184,7 @@ impl super::output::FrameRequest {
 /// offscreen). An adapter the surface offers no format on fails before its device opens.
 pub(super) async fn open_adapter(
     name: &str,
-    window: &Arc<Window>,
+    window: &super::RenderWindow,
     surface: Option<&wgpu::Surface<'static>>,
     adapter: &wgpu::Adapter,
     needs: DeviceNeeds,

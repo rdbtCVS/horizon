@@ -401,6 +401,10 @@ pub enum Mode {
 pub enum Action {
     None,
     Quit,
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    XboxSignIn,
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    XboxOffline,
     Options,
     Accessibility,
     Language,
@@ -469,6 +473,12 @@ pub struct Title {
     warning_check: Cell<[f32; 4]>,
     /// The bottom notice's `PlainTextButton` as last drawn: x, y, width, height.
     credits_button: Cell<[f32; 4]>,
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    uwp_sign_in_status: Vec<String>,
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    uwp_sign_in_enabled: bool,
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    uwp_offline_enabled: bool,
     /// `Minecraft.allowsMultiplayer()` once the account's attributes are known.
     pub allows_multiplayer: bool,
     /// `TitleScreen.getMultiplayerDisabledReason` (a key), read with
@@ -945,6 +955,12 @@ impl Title {
             message_lines: Cell::new(1),
             warning_check: Cell::new([0.0; 4]),
             credits_button: Cell::new([0.0; 4]),
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            uwp_sign_in_status: Vec::new(),
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            uwp_sign_in_enabled: false,
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            uwp_offline_enabled: false,
             allows_multiplayer: true,
             multiplayer_disabled: "title.multiplayer.disabled",
             ban_queue: Default::default(),
@@ -1473,6 +1489,15 @@ impl Title {
         let (title, message) = self.pending_toast.take()?.text();
         Some(crate::toasts::SystemToast::new(title, Some(message)))
     }
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    pub fn uwp_sign_in(&mut self, online: bool, offline: bool, status: &[String]) {
+        self.uwp_sign_in_enabled = online;
+        self.uwp_offline_enabled = offline;
+        if self.uwp_sign_in_status != status {
+            self.uwp_sign_in_status = status.to_vec();
+        }
+    }
+
     /// Apply a toast accepted by the game's toast admission hook.
     pub fn apply_toast(&mut self, toast: crate::toasts::SystemToast) {
         self.toast = Some(toast);
@@ -2549,6 +2574,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 Action::None
             }
             (Mode::Main, Some(2)) => Action::Quit,
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            (Mode::Main, Some(10)) => Action::XboxSignIn,
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            (Mode::Main, Some(11)) => Action::XboxOffline,
             (Mode::BanNotice(_), Some(id @ 120..=122)) => {
                 // BanNoticeScreens' callback: Open in Browser opens the link, Copy copies it
                 // and answers no; all of them run `next`.

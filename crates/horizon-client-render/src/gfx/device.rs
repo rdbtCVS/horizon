@@ -23,15 +23,19 @@ use super::*;
 /// names another.
 pub(crate) fn instance_descriptor(
     backends: wgpu::Backends,
-    window: Option<&Arc<Window>>,
+    window: Option<&RenderWindow>,
     allow_nonconformant: bool,
     dx12_compiler: wgpu::Dx12Compiler,
 ) -> wgpu::InstanceDescriptor {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     if let Some(window) = window {
-        descriptor = descriptor.with_display_handle(Box::new(WindowDisplay(window.clone())));
+        descriptor = descriptor.with_display_handle(Box::new(window.display()));
     }
-    descriptor.backends = backends.with_env();
+    descriptor.backends = if cfg!(target_vendor = "uwp") {
+        wgpu::Backends::DX12
+    } else {
+        backends.with_env()
+    };
     let dx12 = cfg!(windows) && descriptor.backends.contains(wgpu::Backends::DX12);
     // FXC spends about 2.6 s on every start compiling the pipelines (DXC about
     // 1 s); what it compiled once is kept in the game folder and read back
@@ -47,6 +51,9 @@ pub(crate) fn instance_descriptor(
     }
     descriptor.backend_options.dx12.shader_compiler = dx12_compiler;
     let mut descriptor = descriptor.with_env();
+    if cfg!(target_vendor = "uwp") {
+        descriptor.backends = wgpu::Backends::DX12;
+    }
     if allow_nonconformant {
         descriptor
             .flags
@@ -59,21 +66,6 @@ pub fn dx12_shader_cache(home: &std::path::Path) -> std::path::PathBuf {
     home.join("cache").join("dx12-shaders.bin")
 }
 
-/// The window's display connection, so the OpenGL backend creates its EGL
-/// display from the X11 or Wayland connection the window lives on. Without
-/// one, wgpu-hal falls back to `EGL_MESA_platform_surfaceless`, whose configs
-/// cannot present to a window; the backend then reports the surface as
-/// incompatible and the game has no OpenGL to fall back to (`gl not
-/// compatible with provided surface`).
-#[derive(Debug, Clone)]
-struct WindowDisplay(Arc<Window>);
-impl wgpu::rwh::HasDisplayHandle for WindowDisplay {
-    fn display_handle(
-        &self,
-    ) -> std::result::Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
-        wgpu::rwh::HasDisplayHandle::display_handle(&*self.0)
-    }
-}
 /// The backends to open a device on, each tried in turn until one gives a
 /// device. `api` is the player's choice (`GraphicsApi::with_env` applied);
 /// `os` is `std::env::consts::OS`; `arch` the machine's (`horizon_system::machine_arch`), not the
@@ -276,7 +268,7 @@ pub(super) fn parse_device_open_timeout(seconds: Option<&str>) -> Duration {
 /// Offscreen rendering needs no surface, so it can use a GPU the window's
 /// display cannot present from (a headless compositor).
 pub(super) async fn open_device(
-    window: &Arc<Window>,
+    window: &RenderWindow,
     offscreen: bool,
     api: GraphicsApi,
     needs: surface_setup::DeviceNeeds,
@@ -328,20 +320,24 @@ pub(super) async fn open_device(
 /// `open_device`'s tries in turn, each a set of backends and whether a software adapter
 /// (WARP, llvmpipe) is allowed.
 async fn open_device_search(
-    window: Arc<Window>,
+    window: RenderWindow,
     offscreen: bool,
     wgpu_backend: bool,
     api: GraphicsApi,
     needs: surface_setup::DeviceNeeds,
     active_api: &std::sync::Mutex<GraphicsApi>,
 ) -> Result<Opened> {
-    let tries = device_search(
-        api.with_env(),
-        std::env::consts::OS,
-        // The machine's: the x64 build emulated on a Windows ARM64 PC has its GPU too (#7513).
-        horizon_system::machine_arch(),
-        wgpu_backend,
-    );
+    let tries = if cfg!(target_vendor = "uwp") {
+        vec![(vec![wgpu::Backends::DX12], false)]
+    } else {
+        device_search(
+            api.with_env(),
+            std::env::consts::OS,
+            // The machine's: the x64 build emulated on a Windows ARM64 PC has its GPU too (#7513).
+            horizon_system::machine_arch(),
+            wgpu_backend,
+        )
+    };
     let mut first = None;
     for (order, allow_cpu) in tries {
         match open_device_with(&window, offscreen, &order, needs, allow_cpu, active_api).await {
@@ -454,7 +450,7 @@ fn api_for_backends(backends: wgpu::Backends, fallback: GraphicsApi) -> Graphics
 /// `open_device` on `order`'s backends in turn, taking an adapter of the CPU type
 /// (software rendering) only when `allow_cpu`.
 async fn open_device_with(
-    window: &Arc<Window>,
+    window: &RenderWindow,
     offscreen: bool,
     order: &[wgpu::Backends],
     needs: surface_setup::DeviceNeeds,
@@ -496,7 +492,7 @@ enum NoDevice {
 /// all they get). Returns why the backend gave no device.
 async fn open_with_retry(
     backends: wgpu::Backends,
-    window: &Arc<Window>,
+    window: &RenderWindow,
     offscreen: bool,
     needs: surface_setup::DeviceNeeds,
     allow_cpu: bool,
@@ -554,7 +550,7 @@ pub(crate) fn is_broken_haswell_vulkan(info: &wgpu::AdapterInfo) -> bool {
 /// software adapter is taken only when `allow_cpu`.
 async fn open_backend(
     backends: wgpu::Backends,
-    window: &Arc<Window>,
+    window: &RenderWindow,
     offscreen: bool,
     allow_nonconformant: bool,
     needs: surface_setup::DeviceNeeds,
@@ -688,15 +684,15 @@ fn gives_way(failure: &AdapterFailure, allow_cpu: bool) -> bool {
 /// request's.
 async fn surface_and_adapter(
     instance: &wgpu::Instance,
-    window: &Arc<Window>,
+    window: &RenderWindow,
     offscreen: bool,
 ) -> std::result::Result<(Option<wgpu::Surface<'static>>, wgpu::Adapter), NoDevice> {
     let surface = if offscreen {
         None
     } else {
         Some(
-            instance
-                .create_surface(window.clone())
+            window
+                .create_surface(instance)
                 .map_err(|e| NoDevice::Failed(e.to_string()))?,
         )
     };
@@ -717,7 +713,7 @@ async fn surface_and_adapter(
 /// offers another GPU: the FXC instance stays.
 async fn open_dxc(
     fxc: &wgpu::AdapterInfo,
-    window: &Arc<Window>,
+    window: &RenderWindow,
     offscreen: bool,
     open: impl FnOnce(wgpu::Dx12Compiler) -> wgpu::Instance,
 ) -> Option<(

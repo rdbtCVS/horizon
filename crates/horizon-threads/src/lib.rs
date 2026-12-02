@@ -583,6 +583,11 @@ pub fn catch_stop_signals() {
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 pub fn catch_stop_signals() {}
 
+#[cfg(not(all(windows, target_vendor = "uwp")))]
+pub(crate) use mimalloc::MiMalloc as BackingAllocator;
+#[cfg(all(windows, target_vendor = "uwp"))]
+pub(crate) use std::alloc::System as BackingAllocator;
+
 /// The game's global allocator (`#[global_allocator]` in `horizon-client`'s library).
 /// World generation, meshing and the tick allocate and free small blocks on
 /// every worker at once; the system heaps serialise them (Windows' heap was
@@ -591,7 +596,7 @@ pub fn catch_stop_signals() {}
 #[cfg(all(target_os = "linux", not(feature = "test-allocation-count")))]
 pub type Allocator = heap_sample::SamplingAllocator;
 #[cfg(all(not(target_os = "linux"), not(feature = "test-allocation-count")))]
-pub type Allocator = mimalloc::MiMalloc;
+pub type Allocator = BackingAllocator;
 /// The game's mimalloc allocator.
 #[cfg(not(feature = "test-allocation-count"))]
 pub const ALLOCATOR: Allocator = Allocator {};
@@ -625,6 +630,7 @@ pub fn heap_tag(name: &'static str) -> Option<heap_census::Tag> {
 
 /// `mi_option_purge_delay` in mimalloc.h (index 15 in v2 and v3); the bindings
 /// don't name it.
+#[cfg(not(all(windows, target_vendor = "uwp")))]
 const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 /// `mi_option_allow_thp` in mimalloc.h (index 43 in v3); unnamed in the bindings too.
 #[cfg(target_os = "linux")]
@@ -641,6 +647,7 @@ const ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 /// 64 KiB mimalloc page in it is used: in a world at render distance 12 the
 /// game held 200 MiB more that way, at the same load time and frame rate.
 pub fn configure_allocator() {
+    #[cfg(not(all(windows, target_vendor = "uwp")))]
     // SAFETY: sets one integer option, which mimalloc reads at each purge.
     unsafe {
         libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
@@ -657,6 +664,7 @@ pub fn configure_allocator() {
 
 /// The bytes the allocator has committed now and at its peak (mimalloc's
 /// process info), for `horizon-ctl memory`.
+#[cfg(not(all(windows, target_vendor = "uwp")))]
 pub fn allocator_commit() -> (usize, usize) {
     let mut info = [0usize; 8];
     let [
@@ -683,6 +691,12 @@ pub fn allocator_commit() -> (usize, usize) {
         );
     }
     (info[5], info[6])
+}
+
+/// Allocator commit statistics are unavailable from the UWP system allocator.
+#[cfg(all(windows, target_vendor = "uwp"))]
+pub fn allocator_commit() -> (usize, usize) {
+    (0, 0)
 }
 
 /// Bumped by [`release_everywhere`]: each pool thread compares it with the
@@ -731,6 +745,7 @@ pub fn release_free_memory() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(std::thread::current().name().unwrap_or_default().to_owned());
+    #[cfg(not(all(windows, target_vendor = "uwp")))]
     // SAFETY: frees only pages no allocation uses (this thread's heap, shared arenas).
     unsafe {
         libmimalloc_sys::mi_collect(true);
@@ -1127,6 +1142,7 @@ mod tests {
     /// parallel: this must stay the only test here that configures it, or the
     /// default read first sees another test's setting.
     #[test]
+    #[cfg(not(all(windows, target_vendor = "uwp")))]
     fn configuring_the_allocator_purges_at_once() {
         // SAFETY: reads and sets one integer option.
         let get = || unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };

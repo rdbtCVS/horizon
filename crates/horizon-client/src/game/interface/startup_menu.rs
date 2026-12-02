@@ -859,6 +859,10 @@ impl Loading {
     fn menu_action(&mut self, event_loop: &dyn EventLoopCtl, action: Action) {
         match action {
             Action::Quit => event_loop.exit(),
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            Action::XboxSignIn => crate::entry::uwp::session::request_sign_in(),
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            Action::XboxOffline => crate::entry::uwp::session::request_offline(),
             Action::Options => self.open_menu_options(Page::Main),
             Action::Accessibility => self.open_menu_options(Page::Accessibility),
             Action::Language => self.open_menu_options(Page::Language),

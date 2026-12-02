@@ -105,6 +105,7 @@ pub struct Pinger {
 }
 impl Pinger {
     pub fn start(motd: String, port: u16) -> io::Result<Self> {
+        #[cfg(not(all(windows, target_vendor = "uwp")))]
         let socket = UdpSocket::bind(("0.0.0.0", 0))?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -113,7 +114,21 @@ impl Pinger {
             .name("horizon-lan-ping".into())
             .spawn(move || {
                 let target = SocketAddr::V4(SocketAddrV4::new(GROUP, PORT));
+                #[cfg(all(windows, target_vendor = "uwp"))]
+                let mut socket = None;
                 while !flag.load(Ordering::Relaxed) {
+                    #[cfg(all(windows, target_vendor = "uwp"))]
+                    {
+                        if socket.is_none() {
+                            socket = UdpSocket::bind(("0.0.0.0", 0)).ok();
+                        }
+                        if socket.as_ref().is_some_and(|socket| {
+                            socket.send_to(message.as_bytes(), target).is_err()
+                        }) {
+                            socket = None;
+                        }
+                    }
+                    #[cfg(not(all(windows, target_vendor = "uwp")))]
                     let _ = socket.send_to(message.as_bytes(), target);
                     let mut slept = Duration::ZERO;
                     while slept < INTERVAL && !flag.load(Ordering::Relaxed) {
@@ -203,6 +218,7 @@ impl Scanner {
         let games: Games = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         // Constructing multiplayer screens in unit tests must not open the LAN.
+        #[cfg(not(all(windows, target_vendor = "uwp")))]
         if !cfg!(test)
             && !super::test_loopback()
             && let Ok(socket) = bind_listener()
@@ -211,6 +227,23 @@ impl Scanner {
             let _ = std::thread::Builder::new()
                 .name("horizon-lan-scan".into())
                 .spawn(move || listen(socket, games, stop));
+        }
+        #[cfg(all(windows, target_vendor = "uwp"))]
+        if !cfg!(test) && !super::test_loopback() {
+            let (games, stop) = (games.clone(), stop.clone());
+            let _ = std::thread::Builder::new()
+                .name("horizon-lan-scan".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok(socket) = bind_listener() {
+                            listen(socket, games.clone(), stop.clone());
+                        }
+                        // After resume the previous network interface can be gone.
+                        if !stop.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
+                });
         }
         Self {
             inner: Arc::new(ScanInner {
@@ -254,8 +287,21 @@ fn bind_listener() -> io::Result<UdpSocket> {
 fn listen(socket: UdpSocket, games: Games, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; 1024];
     while !stop.load(Ordering::Relaxed) {
-        let Ok((n, from)) = socket.recv_from(&mut buf) else {
-            continue;
+        let (n, from) = match socket.recv_from(&mut buf) {
+            Ok(packet) => packet,
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return;
+            }
+            Err(_) => continue,
         };
         let text = String::from_utf8_lossy(&buf[..n]);
         add_server(&mut games.lock().unwrap(), &text, &from.ip().to_string());

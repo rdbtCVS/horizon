@@ -1,10 +1,8 @@
 //! Splitscreen: several players' renderers draw offscreen on one device, and the
 //! compositor copies each frame into its place on a window's surface. A window holds views but
 //! never owns them, so a view can later move to another window (another monitor, detached).
-use super::Renderer;
+use super::{RenderWindow, Renderer};
 use crate::Result;
-use std::sync::Arc;
-use winit::window::Window;
 
 pub struct Compositor {
     surface: wgpu::Surface<'static>,
@@ -17,7 +15,8 @@ pub struct Compositor {
 
 impl Renderer {
     /// A compositor for `window` on this renderer's device, presenting on the surface it gave up.
-    pub fn compositor(&self, window: Arc<Window>) -> Result<Compositor> {
+    pub fn compositor(&self, window: impl Into<RenderWindow>) -> Result<Compositor> {
+        let window = window.into();
         // The surface this renderer set aside for its successor (`release_surface`), else a new
         // one: a window can't keep two.
         let spare = self
@@ -27,7 +26,7 @@ impl Renderer {
             .take();
         let surface = match spare {
             Some(surface) => surface,
-            None => self.instance.create_surface(window.clone())?,
+            None => window.create_surface(&self.instance)?,
         };
         Compositor::new(
             surface,
