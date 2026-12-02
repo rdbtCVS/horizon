@@ -1307,6 +1307,8 @@ impl crate::Adapter for super::Adapter {
                         None
                     }
                 }
+                #[cfg(target_vendor = "uwp")]
+                SurfaceTarget::CoreWindow(_) => None,
                 SurfaceTarget::Visual(_)
                 | SurfaceTarget::SurfaceHandle(_)
                 | SurfaceTarget::SwapChainPanel(_) => None,
@@ -1362,6 +1364,8 @@ impl crate::Adapter for super::Adapter {
                 | wgt::TextureUses::COPY_DST,
             present_modes,
             composite_alpha_modes: match surface.target {
+                #[cfg(target_vendor = "uwp")]
+                SurfaceTarget::CoreWindow(_) => vec![wgt::CompositeAlphaMode::Opaque],
                 SurfaceTarget::WndHandle(_) => vec![wgt::CompositeAlphaMode::Opaque],
                 SurfaceTarget::Visual(_)
                 | SurfaceTarget::VisualFromWndHandle { .. }

@@ -9,6 +9,12 @@ static GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
 fn main() {
     horizon_guest_stack::run_main(|| {
         std::hint::black_box(&GAME_IDENTITY);
+        #[cfg(not(target_vendor = "uwp"))]
         horizon_game::main();
+        #[cfg(target_vendor = "uwp")]
+        if let Err(error) = horizon_game::run_uwp() {
+            eprintln!("Horizon: {error}");
+            std::process::exit(1);
+        }
     });
 }

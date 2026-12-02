@@ -5,7 +5,7 @@
 //! process's memory: it is never logged, printed or written anywhere.
 use std::{
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -20,6 +20,8 @@ pub struct AuthSession {
     pub uuid: u128,
     pub xuid: Option<String>,
     access_token: String,
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    expires_at: Option<u64>,
 }
 impl std::fmt::Debug for AuthSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,6 +49,8 @@ impl AuthSession {
             uuid,
             xuid: None,
             access_token: access_token.to_owned(),
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            expires_at: jwt_expiry(access_token),
         }
     }
 
@@ -76,6 +80,11 @@ impl AuthSession {
             uuid,
             xuid: field("xuid").map(str::to_owned),
             access_token: access_token.to_owned(),
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            expires_at: jwt_expiry(access_token)
+                .into_iter()
+                .chain(v.get("expires_at").and_then(serde_json::Value::as_u64))
+                .min(),
         })
     }
     /// Read the session file the launcher wrote and delete it at once. It
@@ -109,13 +118,10 @@ impl AuthSession {
     /// service would refuse it. A token that doesn't read as a JWT counts as good: the server
     /// says.
     pub fn expired(&self) -> bool {
-        let exp = self
-            .access_token
-            .split('.')
-            .nth(1)
-            .and_then(|p| crate::skins::base64_decode(&p.replace('-', "+").replace('_', "/")))
-            .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
-            .and_then(|v| v.get("exp")?.as_u64());
+        #[cfg(all(windows, target_vendor = "uwp"))]
+        let exp = self.expires_at;
+        #[cfg(not(all(windows, target_vendor = "uwp")))]
+        let exp = jwt_expiry(&self.access_token);
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -123,14 +129,40 @@ impl AuthSession {
     }
 }
 
-static CURRENT: OnceLock<Arc<AuthSession>> = OnceLock::new();
-
-/// The account this game was started with (set once at start).
-pub fn set_current(session: AuthSession) {
-    let _ = CURRENT.set(Arc::new(session));
+fn jwt_expiry(token: &str) -> Option<u64> {
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|part| crate::skins::base64_decode(&part.replace('-', "+").replace('_', "/")))
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|body| body.get("exp")?.as_u64())
 }
+
+#[cfg(not(all(windows, target_vendor = "uwp")))]
+static CURRENT: std::sync::OnceLock<Arc<AuthSession>> = std::sync::OnceLock::new();
+#[cfg(all(windows, target_vendor = "uwp"))]
+static CURRENT: Mutex<Option<Arc<AuthSession>>> = Mutex::new(None);
+
+/// The account used for new connections.
+pub fn set_current(session: AuthSession) {
+    #[cfg(not(all(windows, target_vendor = "uwp")))]
+    let _ = CURRENT.set(Arc::new(session));
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    {
+        *CURRENT.lock().unwrap() = Some(Arc::new(session));
+    }
+}
+
 pub fn current() -> Option<Arc<AuthSession>> {
-    CURRENT.get().cloned()
+    #[cfg(not(all(windows, target_vendor = "uwp")))]
+    return CURRENT.get().cloned();
+
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    CURRENT
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|session| !session.expired())
 }
 
 /// Why joining a server through the session service failed, like the
@@ -217,6 +249,15 @@ pub(crate) fn discovery() -> Result<Arc<serde_json::Value>, JoinError> {
     if let Some(d) = CACHE.lock().unwrap().clone() {
         return Ok(d);
     }
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    let doc: serde_json::Value = {
+        let (status, body) = uwp::request(&discovery_url(), None)?;
+        if status != 200 {
+            return Err(JoinError::Unavailable);
+        }
+        serde_json::from_str(&body).map_err(|_| JoinError::Unavailable)?
+    };
+    #[cfg(not(all(windows, target_vendor = "uwp")))]
     let doc: serde_json::Value = agent()
         .get(&discovery_url())
         .call()
@@ -316,6 +357,16 @@ pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinE
 fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
     let doc = discovery()?;
     let url = endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?;
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    {
+        let (status, body) = uwp::request(&url, Some(&join_request(session, server_hash)))?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(JoinError::from_response(status, &body))
+        }
+    }
+    #[cfg(not(all(windows, target_vendor = "uwp")))]
     match agent()
         .post(&url)
         .set("Content-Type", "application/json; charset=utf-8")
@@ -337,6 +388,10 @@ fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), Join
         }
     }
 }
+
+#[cfg(all(windows, target_vendor = "uwp"))]
+#[allow(unsafe_code)]
+mod uwp;
 
 /// The account's chat key pair (ProfileKeyPair): the private key that signs
 /// its chat, the public key with the services' signature over it, and when
@@ -688,6 +743,19 @@ mod tests {
             }
         }
         out
+    }
+
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    #[test]
+    fn a_transient_session_uses_reported_expiry_for_an_opaque_token() {
+        let body = serde_json::json!({
+            "name": "Ann",
+            "uuid": "0123456789abcdef0123456789abcdef",
+            "access_token": "opaque",
+            "expires_at": 1,
+        });
+        let session = AuthSession::parse(&body.to_string()).unwrap();
+        assert!(session.expired());
     }
 
     #[test]

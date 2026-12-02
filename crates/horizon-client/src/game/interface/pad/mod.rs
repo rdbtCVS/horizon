@@ -67,7 +67,7 @@ pub(super) struct Pads {
     /// The pad behind `feed`.
     feed_source: Option<PadId>,
     /// The real controllers and the DualSense's output.
-    #[cfg(feature = "controllers")]
+    #[cfg(all(feature = "controllers", not(target_vendor = "uwp")))]
     devices: hardware::Devices,
     /// The virtual pad of `horizon-ctl pad`.
     injected: PadState,
@@ -157,13 +157,15 @@ struct Context {
 
 mod capture;
 mod guide;
-#[cfg(feature = "controllers")]
+#[cfg(all(feature = "controllers", not(target_vendor = "uwp")))]
 mod hardware;
 #[cfg(test)]
 mod parity_tests;
 mod radial_play;
 #[cfg(test)]
 mod source_tests;
+#[cfg(all(feature = "controllers", target_vendor = "uwp"))]
+mod uwp;
 pub(super) use hardware::{PadId, PadRouter};
 
 /// How many of the radial menu's last actions `pad status` lists.
@@ -201,7 +203,10 @@ enum Connection {
 }
 
 /// What a controller did since the last frame.
-#[cfg_attr(not(feature = "controllers"), allow(dead_code))]
+#[cfg_attr(
+    any(not(feature = "controllers"), target_vendor = "uwp"),
+    allow(dead_code)
+)]
 pub(in crate::game) enum PadEvent {
     Press(PadId, Button),
     /// Disconnected (out of battery, unplugged, out of range).
@@ -214,7 +219,7 @@ pub(in crate::game) enum PadEvent {
 
 /// A build without the `controllers` feature (the server build, which must not need libudev): no
 /// hardware pads, only `horizon-ctl pad`'s virtual one.
-#[cfg(not(feature = "controllers"))]
+#[cfg(any(not(feature = "controllers"), target_vendor = "uwp"))]
 mod hardware {
     use super::{super::Game, Pads};
     use horizon_client::gamepad::{PadState, Pulse, Rumble};
@@ -222,6 +227,11 @@ mod hardware {
 
     impl Pads {
         pub(super) fn read(&mut self) -> PadState {
+            #[cfg(all(feature = "controllers", target_vendor = "uwp"))]
+            {
+                return super::uwp::read(self);
+            }
+            #[cfg(not(all(feature = "controllers", target_vendor = "uwp")))]
             PadState::default()
         }
         pub(in crate::game) fn release_hardware(&mut self) {}
@@ -584,7 +594,11 @@ impl Game<'_> {
         self.pad.radial.cancel();
         self.direct_craft_stop();
         let held_sticks = [
-            self.pad_stick_held(0, self.pad.state.left, self.settings.controller.move_deadzone),
+            self.pad_stick_held(
+                0,
+                self.pad.state.left,
+                self.settings.controller.move_deadzone,
+            ),
             self.pad_stick_held(
                 1,
                 self.pad.state.right,

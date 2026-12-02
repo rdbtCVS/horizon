@@ -208,6 +208,21 @@ impl Game<'_> {
             // InputQuirks.RESTORE_KEY_STATE_AFTER_MOUSE_GRAB is off (macOS).
             self.restore_held_keys();
         }
+        #[cfg(all(windows, target_vendor = "uwp"))]
+        if self.window.is_none() {
+            use windows::UI::Core::{CoreCursor, CoreCursorType};
+            let host = crate::entry::uwp::host();
+            if capture {
+                if !self.captured {
+                    self.mouse.set_ignore_first_move();
+                }
+                let _ = host.window.SetPointerCursor(None::<&CoreCursor>);
+            } else if let Ok(cursor) = CoreCursor::CreateCursor(CoreCursorType::Arrow, 0) {
+                let _ = host.window.SetPointerCursor(&cursor);
+            }
+            self.captured = capture;
+            return;
+        }
         let Some(window) = &self.window else { return };
         let size = self.renderer.as_ref().map_or_else(
             || window.inner_size().into(),

@@ -162,6 +162,10 @@ impl Title {
                 if let Some(nightly) = horizon_core::release::nightly_label() {
                     batch.text(atlas, &nightly, 2.0, 2.0, u32::MAX, true);
                 }
+                #[cfg(all(windows, target_vendor = "uwp"))]
+                for (row, status) in self.uwp_sign_in_status.iter().enumerate() {
+                    batch.text(atlas, status, 4.0, 14.0 + row as f32 * 11.0, u32::MAX, true);
+                }
                 let notice = &lang::get_or(
                     "horizon.title.not_affiliated",
                     "Not affiliated with Mojang or Microsoft",

@@ -7468,6 +7468,19 @@ impl Game<'_> {
         self.native_player_level_changed(old_level);
     }
     /// Rebuild GPU-owned state after the backend reports device loss.
+    fn render_window(&self) -> Result<Option<horizon_client::gfx::RenderWindow>> {
+        #[cfg(target_vendor = "uwp")]
+        {
+            let host = crate::entry::uwp::host();
+            return Ok(Some(horizon_client::gfx::RenderWindow::CoreWindow {
+                window: host.window.clone(),
+                size: host.size()?,
+            }));
+        }
+        #[cfg(not(target_vendor = "uwp"))]
+        Ok(self.window.clone().map(Into::into))
+    }
+
     fn recover_device(&mut self) -> Result<()> {
         if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
             return Ok(());
@@ -7497,8 +7510,7 @@ impl Game<'_> {
         }
         self.last_device_recovery = Some(now);
         let window = self
-            .window
-            .clone()
+            .render_window()?
             .ok_or("no window for graphics recovery")?;
         log::warn!("Horizon: rebuilding the renderer after graphics device loss");
         // Drop the old surface and device before opening another on this window.

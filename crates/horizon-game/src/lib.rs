@@ -55,3 +55,10 @@ pub fn main() {
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
 /// Run an executable's whole `main` on a main thread stack the guest fits on.
 pub use horizon_guest_stack::run_main;
+
+/// Runs the game on the UWP CoreApplication view thread.
+#[cfg(target_vendor = "uwp")]
+pub fn run_uwp() -> Result<(), Box<dyn std::error::Error>> {
+    horizon_client::entry::run_uwp(main)?;
+    Ok(())
+}

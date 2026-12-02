@@ -30,6 +30,8 @@ impl Game<'_> {
                 self.begin_closing_save(true)?;
                 event_loop.set_control_flow(ControlFlow::Poll);
             }
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            Action::XboxSignIn => crate::entry::uwp::session::request_sign_in(),
             Action::Options => self.open_options(true),
             Action::Accessibility => {
                 self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)

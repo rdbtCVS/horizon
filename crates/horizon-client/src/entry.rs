@@ -4,6 +4,16 @@ use horizon_mod_package::selection::{Argument, LaunchArguments};
 pub(crate) mod dedicated_arguments;
 pub(crate) mod runtime_environment;
 
+#[cfg(all(windows, target_vendor = "uwp"))]
+#[allow(unsafe_code)]
+pub(crate) mod uwp;
+
+/// Starts the packaged executable inside the WinRT view.
+#[cfg(target_vendor = "uwp")]
+pub fn run_uwp(start: fn()) -> windows::core::Result<()> {
+    uwp::run(start)
+}
+
 /// Validated startup state. No native hooks or workers may run before prepare returns.
 pub struct Startup {
     launch: LaunchArguments,
@@ -22,13 +32,23 @@ impl Startup {
 /// and resource marker metadata only: no logging, account loading, mods or worker threads.
 /// Account IO, cwd changes and command registration remain in Options::read, after leases.
 pub fn prepare() -> Startup {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, not(target_vendor = "uwp"))
+    ))]
     horizon_mod_package::holder::enter();
+    #[cfg(not(target_vendor = "uwp"))]
     game::exit_if_supervisor_is_gone();
     let result: crate::Result<_> = (|| {
-        let mut command = std::process::Command::new(std::env::current_exe()?);
-        command.args(std::env::args_os().skip(1));
-        let launch = LaunchArguments::for_command(&command)?;
+        #[cfg(not(target_vendor = "uwp"))]
+        let launch = {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command.args(std::env::args_os().skip(1));
+            LaunchArguments::for_command(&command)?
+        };
+        #[cfg(target_vendor = "uwp")]
+        let launch = packaged_launch()?;
         let options = game::Options::validate(launch.clone())?;
         Ok((launch, options))
     })();
@@ -39,15 +59,53 @@ pub fn prepare() -> Startup {
     let Some(options) = options else {
         std::process::exit(0);
     };
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, not(target_vendor = "uwp"))
+    ))]
     let capture = horizon_mod_package::holder::acquire(&launch);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, not(target_vendor = "uwp"))
+    )))]
     let capture = None;
     Startup {
         launch,
         options,
         _capture: capture,
     }
+}
+
+#[cfg(target_vendor = "uwp")]
+fn packaged_launch() -> crate::Result<LaunchArguments> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use windows::ApplicationModel::Package;
+
+    let local = local_folder()?;
+    let installed = Package::Current()?.InstalledLocation()?.Path()?;
+    let resources = PathBuf::from(OsString::from_wide(installed.as_wide()))
+        .join("resources")
+        .join(horizon_core::version::VERSION_ID);
+    let resources = resources.to_str().ok_or("Invalid package resources path")?;
+    Ok(LaunchArguments::parse(
+        ["--resources".to_owned(), resources.to_owned()].into_iter(),
+        &local,
+        &local,
+        None,
+    )?)
+}
+
+#[cfg(all(windows, target_vendor = "uwp"))]
+fn local_folder() -> windows::core::Result<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    let path = windows::Storage::ApplicationData::Current()?
+        .LocalFolder()?
+        .Path()?;
+    Ok(OsString::from_wide(path.as_wide()).into())
 }
 
 /// Refuse startup if any merged copy could not be installed, before loading any mod.

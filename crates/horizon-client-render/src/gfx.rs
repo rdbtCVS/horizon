@@ -1765,7 +1765,7 @@ pub struct Renderer {
     reading: output::DisplayReading,
     /// The watch was just made: the settings' Auto values take what it reported.
     display_fresh: bool,
-    window: Arc<Window>,
+    window: RenderWindow,
     pub device: wgpu::Device,
     /// The shader modules, layouts and pipelines kept for the next renderer on
     /// this device ([`reuse`]).
@@ -2779,6 +2779,8 @@ fn mip_chain_layers(
 }
 mod device;
 pub use device::*;
+mod render_window;
+pub use render_window::RenderWindow;
 /// Logs a step of the renderer's start, for a native crash in the graphics
 /// driver: it leaves no panic or crash report, so the log's last line is the
 /// only sign of where the game stopped. The log file is written unbuffered;
@@ -2852,7 +2854,7 @@ impl Renderer {
     }
 
     pub async fn new(
-        window: Arc<Window>,
+        window: impl Into<RenderWindow>,
         offscreen: bool,
         sprite_pixels: &[u8],
         sprite_size: u32,
@@ -2876,6 +2878,7 @@ impl Renderer {
         request: output::FrameRequest,
         display: output::DisplayReading,
     ) -> Result<Self> {
+        let window = window.into();
         shader_loop_proofs();
         let Opened {
             instance,
@@ -2903,7 +2906,7 @@ impl Renderer {
                             .take();
                         Some(match spare {
                             Some(surface) => surface,
-                            None => renderer.instance.create_surface(window.clone())?,
+                            None => window.create_surface(&renderer.instance)?,
                         })
                     },
                     instance: renderer.instance.clone(),
@@ -5745,7 +5748,7 @@ impl Renderer {
         self.surface = None;
         let surface = match spare {
             Some(surface) => surface,
-            None => self.instance.create_surface(self.window.clone())?,
+            None => self.window.create_surface(&self.instance)?,
         };
         let configured = Self::configure(
             &self.device,
@@ -5843,6 +5846,10 @@ impl Renderer {
         self.suspended = !drawable_size(width, height, max);
         if self.suspended {
             return;
+        }
+        #[cfg(target_vendor = "uwp")]
+        if let RenderWindow::CoreWindow { size, .. } = &mut self.window {
+            *size = winit::dpi::PhysicalSize::new(width, height);
         }
         self.config.width = width;
         self.config.height = height;
@@ -8823,6 +8830,7 @@ impl Renderer {
         // HDR output without the HUD's layer (or the float frame HDR was started with) or
         // the title screen.
         let fg = !frame.gui_only
+            && self.window.desktop().is_some()
             && self.frame_export.is_none()
             && self.frame_gen.on
             && !(self.frame_gen.paused || self.frame_gen.refused || self.frame_gen.no_room)
@@ -8895,7 +8903,7 @@ impl Renderer {
                     &self.queue,
                     self.surface.as_ref(),
                     self.offscreen.as_ref(),
-                    &self.window,
+                    self.window.desktop()?,
                     &config,
                 );
                 if frames.is_some() {

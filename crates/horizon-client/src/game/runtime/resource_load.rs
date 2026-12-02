@@ -51,7 +51,8 @@ impl Progress {
 /// output stays byte-identical; only an ordinary launch shows the window first.
 pub(super) fn synchronous_startup(options: &Options) -> bool {
     // A headless game has no window for the loading screen.
-    options.headless
+    cfg!(target_vendor = "uwp")
+        || options.headless
         || options.frames.is_some()
         || options.world_frames.is_some()
         || options.benchmark.is_some()
@@ -272,7 +273,7 @@ pub(super) fn load_core(
                             Biomes::load(resources)
                         }
                     })
-                        .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?,
                 );
                 // A launch that names a world: its data preload needs only the
                 // block registry and the biomes, so it starts here rather than

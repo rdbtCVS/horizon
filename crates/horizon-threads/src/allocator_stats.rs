@@ -1,6 +1,7 @@
 //! The heap the program has in use in mimalloc, from its statistics.
 
 /// The number after `"key":` on a line of mimalloc's JSON.
+#[cfg(not(all(windows, target_vendor = "uwp")))]
 fn field(line: &str, key: &str) -> Option<usize> {
     let from = line.find(&format!("\"{key}\":"))? + key.len() + 3;
     let digits: String = line[from..]
@@ -16,6 +17,7 @@ fn field(line: &str, key: &str) -> Option<usize> {
 /// that class costs. The huge class prints no `page_size`: its blocks have no size class of their
 /// own, and the statistics say only how many huge pages there are, not how big, so they are left
 /// out.
+#[cfg(not(all(windows, target_vendor = "uwp")))]
 fn in_use(json: &str) -> Option<usize> {
     let bins = json.split("\"page_bins\"").nth(1)?;
     let bins = bins.split(']').next()?;
@@ -30,6 +32,7 @@ fn in_use(json: &str) -> Option<usize> {
     Some(total)
 }
 
+#[cfg(not(all(windows, target_vendor = "uwp")))]
 fn stats_json() -> Option<String> {
     // SAFETY: a null buffer asks mimalloc for one of its own, freed below with its `mi_free`.
     let raw = unsafe { libmimalloc_sys::mi_stats_get_json(0, std::ptr::null_mut()) };
@@ -48,11 +51,18 @@ fn stats_json() -> Option<String> {
 /// The bytes of the pages holding allocations now: the heap in use, counting each page whole.
 /// A huge block (one bigger than the largest size class) is not counted: this build's statistics do
 /// not say how big one is, so the live figure leaves them out and `overhead_mb` takes them in.
+#[cfg(not(all(windows, target_vendor = "uwp")))]
 pub fn live_bytes() -> Option<usize> {
     in_use(&stats_json()?)
 }
 
-#[cfg(test)]
+/// The UWP system allocator does not provide mimalloc page statistics.
+#[cfg(all(windows, target_vendor = "uwp"))]
+pub fn live_bytes() -> Option<usize> {
+    None
+}
+
+#[cfg(all(test, not(all(windows, target_vendor = "uwp"))))]
 mod tests {
     use super::*;
 

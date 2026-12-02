@@ -1,6 +1,7 @@
 //! The client's world data, rendering and screens: chunks, meshing, light, streaming, the renderer,
 //! the HUD, menus and settings. Gameplay (horizon-client) builds on it; nothing here reaches gameplay.
-#![forbid(unsafe_code)]
+#![cfg_attr(target_vendor = "uwp", deny(unsafe_code))]
+#![cfg_attr(not(target_vendor = "uwp"), forbid(unsafe_code))]
 pub mod android_gamepad;
 pub mod android_runtime;
 pub mod assets;

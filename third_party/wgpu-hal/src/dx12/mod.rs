@@ -83,8 +83,8 @@ mod conv;
 mod dcomp;
 mod descriptor;
 mod device;
-pub mod disk_cache;
 mod device_creation;
+pub mod disk_cache;
 mod instance;
 mod pipeline_desc;
 mod sampler;
@@ -619,6 +619,8 @@ struct SwapChain {
 }
 
 enum SurfaceTarget {
+    #[cfg(target_vendor = "uwp")]
+    CoreWindow(windows::core::IUnknown),
     /// Borrowed, lifetime externally managed
     WndHandle(Foundation::HWND),
     /// `handle` is borrowed, lifetime externally managed
@@ -1550,6 +1552,22 @@ impl crate::Surface for Surface {
                     Flags: flags.0 as u32,
                 };
                 let swap_chain1 = match self.target {
+                    #[cfg(target_vendor = "uwp")]
+                    SurfaceTarget::CoreWindow(ref window) => {
+                        let desc = Dxgi::DXGI_SWAP_CHAIN_DESC1 {
+                            AlphaMode: Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
+                            ..desc
+                        };
+                        profiling::scope!("IDXGIFactory2::CreateSwapChainForCoreWindow");
+                        unsafe {
+                            self.factory.CreateSwapChainForCoreWindow(
+                                &device.present_queue,
+                                window,
+                                &desc,
+                                None,
+                            )
+                        }
+                    }
                     SurfaceTarget::Visual(_)
                     | SurfaceTarget::VisualFromWndHandle { .. }
                     | SurfaceTarget::SwapChainPanel(_) => {
@@ -1598,6 +1616,8 @@ impl crate::Surface for Surface {
                 })?;
 
                 match &self.target {
+                    #[cfg(target_vendor = "uwp")]
+                    SurfaceTarget::CoreWindow(_) => {}
                     SurfaceTarget::WndHandle(_) | SurfaceTarget::SurfaceHandle(_) => {}
                     SurfaceTarget::VisualFromWndHandle {
                         handle,
@@ -1670,6 +1690,8 @@ impl crate::Surface for Surface {
         })?;
 
         match self.target {
+            #[cfg(target_vendor = "uwp")]
+            SurfaceTarget::CoreWindow(_) => {}
             SurfaceTarget::WndHandle(wnd_handle) => {
                 // Disable automatic Alt+Enter handling by DXGI.
                 unsafe {

@@ -95,6 +95,8 @@ struct Flags {
     fail_tick: AtomicBool,
     /// `Minecraft.pause`: a single-player pause screen is open.
     paused: AtomicBool,
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    app_suspended: AtomicBool,
     /// The manual clock exposed as a native internal. Game exports own `export_ticks`.
     export_clock: AtomicBool,
     export_ticks: export_clock::Slot,
@@ -318,6 +320,36 @@ impl Integrated {
     pub fn published(&self) -> Option<u16> {
         Some(self.flags.published.load(Ordering::Relaxed)).filter(|&p| p != 0)
     }
+    /// The UWP suspension callback must yield the dispatcher while the world owner flushes.
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    pub(super) fn save_on_suspend(&self, deferral: windows::ApplicationModel::SuspendingDeferral) {
+        struct Complete(windows::ApplicationModel::SuspendingDeferral);
+        impl Drop for Complete {
+            fn drop(&mut self) {
+                if let Err(error) = self.0.Complete() {
+                    log::warn!("Completing suspension after world save: {error}");
+                }
+            }
+        }
+
+        self.flags.app_suspended.store(true, Ordering::Release);
+        let completion = Complete(deferral);
+        let task: Task = Box::new(move |game| {
+            if let Err(error) = game.save_game_with(true) {
+                log::error!("Saving integrated world on suspension: {error}");
+            }
+            drop(completion);
+        });
+        if self.tasks.send(task).is_err() {
+            log::warn!("Integrated server stopped before receiving the suspension save");
+        }
+    }
+
+    #[cfg(all(windows, target_vendor = "uwp"))]
+    pub(super) fn resume_after_suspend(&self) {
+        self.flags.app_suspended.store(false, Ordering::Release);
+    }
+
     /// `executeBlocking`: run `f` on the server thread between two ticks and
     /// wait for its answer; `None` once the server has stopped, or when it has
     /// not answered within `CALL_TIMEOUT` (`f` still runs there later). The log
@@ -884,6 +916,12 @@ impl Game<'_> {
             self.run_tasks(flags);
             if flags.stop.load(Ordering::Acquire) {
                 break;
+            }
+            #[cfg(all(windows, target_vendor = "uwp"))]
+            if flags.app_suspended.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(16));
+                next = Instant::now();
+                continue;
             }
             if let Some(clock) = flags.export_ticks.active() {
                 was_lockstep = true;

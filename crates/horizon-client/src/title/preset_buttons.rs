@@ -114,6 +114,18 @@ impl Title {
                     button.icon = Some((icon, 15.0));
                     buttons.push(button);
                 }
+                #[cfg(all(windows, target_vendor = "uwp"))]
+                buttons.push(
+                    b(
+                        cx + 51.0,
+                        y + 72.0,
+                        (w - cx - 53.0).min(108.0),
+                        &lang::get("horizon.uwp.account.sign_in"),
+                        self.uwp_sign_in_enabled,
+                        10,
+                    )
+                    .identified("xbox-sign-in"),
+                );
                 buttons
             }
             Mode::Select { worlds, selected } => {

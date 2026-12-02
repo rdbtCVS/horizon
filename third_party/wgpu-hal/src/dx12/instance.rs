@@ -1,6 +1,8 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 use parking_lot::RwLock;
+#[cfg(target_vendor = "uwp")]
+use windows::core::Interface as _;
 use windows::Win32::{Foundation, Graphics::Dxgi};
 
 use super::SurfaceTarget;
@@ -136,6 +138,25 @@ impl crate::Instance for super::Instance {
             raw_window_handle::RawDisplayHandle::Windows(_)
         ));
         match window_handle {
+            #[cfg(target_vendor = "uwp")]
+            raw_window_handle::RawWindowHandle::WinRt(handle) => {
+                // SAFETY: the raw-window-handle contract supplies a live CoreWindow
+                // COM interface. Take our own reference for the lifetime of the surface.
+                let window = unsafe {
+                    windows::core::IUnknown::from_raw_borrowed(&handle.core_window.as_ptr())
+                        .expect("CoreWindow handle is non-null")
+                        .clone()
+                };
+                Ok(super::Surface {
+                    factory: self.factory.clone(),
+                    factory_media: None,
+                    target: SurfaceTarget::CoreWindow(window),
+                    supports_allow_tearing: false,
+                    swap_chain: RwLock::new(None),
+                    options: self.options.clone(),
+                    hdr_source: None,
+                })
+            }
             raw_window_handle::RawWindowHandle::Win32(handle) => {
                 // https://github.com/rust-windowing/raw-window-handle/issues/171
                 let handle = Foundation::HWND(handle.hwnd.get() as *mut _);
@@ -158,7 +179,7 @@ impl crate::Instance for super::Instance {
                 })
             }
             _ => Err(crate::InstanceError::new(format!(
-                "window handle {window_handle:?} is not a Win32 handle"
+                "unsupported DX12 window handle {window_handle:?}"
             ))),
         }
     }

@@ -25,7 +25,7 @@ impl<K: PartialEq> FrameAttempt<K> {
 impl Game<'_> {
     pub(super) fn renderer_for(
         &self,
-        window: Arc<Window>,
+        window: impl Into<horizon_client::gfx::RenderWindow>,
         pack: &PackResources,
         gui: &UiResources,
     ) -> Result<Renderer> {
@@ -123,7 +123,7 @@ impl Game<'_> {
     /// pipelines that come out the same and the world the old one holds (`Renderer::take_world`):
     /// only what draws in the frame is made again, and no section is meshed again.
     fn rebuild_renderer(&mut self) -> Result<()> {
-        let Some(window) = self.window.clone() else {
+        let Some(window) = self.render_window()? else {
             return Ok(());
         };
         let started = std::time::Instant::now();
@@ -273,7 +273,10 @@ impl Game<'_> {
         horizon_client::ui_theme::reset_atlas();
     }
 
-    pub(super) fn new_renderer(&self, window: Arc<Window>) -> Result<Renderer> {
+    pub(super) fn new_renderer(
+        &self,
+        window: impl Into<horizon_client::gfx::RenderWindow>,
+    ) -> Result<Renderer> {
         self.renderer_for(window, &self.pack, &self.gui)
     }
 
