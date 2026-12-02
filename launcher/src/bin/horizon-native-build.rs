@@ -3,13 +3,13 @@
 //!
 //! ```text
 //! horizon-native-build --build <game build> --resources <prepared resources> --sdk <prebuilt game>
-//!     --source <source .tar.gz> --revision <commit> --home <game folder> --work <folder>
+//!     --source <source .tar.gz> [--revision <commit>] --home <game folder> --work <folder>
 //! ```
 //!
 //! `--build` is an unpacked game release; `--resources` what `horizon-prepare` made for it;
 //! `--home` the instance's game folder (its `horizon-native-mods/`, turned on in `horizon-mods.txt`);
 //! `--sdk` the release's prebuilt game (`tools/prebuilt_game.py build` output, its
-//! `horizon-prebuilt.json` naming `--revision`); `--source` the release's source archive.
+//! `horizon-prebuilt.json` naming the commit, the default `--revision`); `--source` the release's source archive.
 //! Everything the build keeps (toolchain, Cargo home, caches, the built versions) goes into
 //! `--work`, used as Horizon's launcher home; the inputs are hard-linked, never changed.
 //!
@@ -32,7 +32,7 @@ struct Args {
 }
 
 const USAGE: &str = "usage: horizon-native-build --build DIR --resources DIR --sdk DIR --source FILE \
-                     --revision COMMIT --home DIR --work DIR";
+                     [--revision COMMIT] --home DIR --work DIR";
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let value = |name: &str, args: &mut dyn Iterator<Item = OsString>| {
@@ -60,14 +60,24 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Args, String> {
         let p = PathBuf::from(need(name, v)?);
         std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display()))
     };
-    let revision = need("--revision", revision)?.to_string_lossy().to_lowercase();
+    let sdk = path("--sdk", sdk)?;
+    // Without --revision: the commit the prebuilt game was built from.
+    let revision = match revision {
+        Some(revision) => revision.to_string_lossy().to_lowercase(),
+        None => {
+            let identity = sdk.join("horizon-prebuilt.json");
+            let text = fs::read_to_string(&identity).map_err(|e| format!("{}: {e}", identity.display()))?;
+            let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", identity.display()))?;
+            json["commit"].as_str().unwrap_or_default().to_lowercase()
+        }
+    };
     if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("--revision must be a full 40-character commit".into());
     }
     Ok(Args {
         build: path("--build", build)?,
         resources: path("--resources", resources)?,
-        sdk: path("--sdk", sdk)?,
+        sdk,
         source: path("--source", source)?,
         revision,
         home: path("--home", home)?,
