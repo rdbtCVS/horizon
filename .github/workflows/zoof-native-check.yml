@@ -85,12 +85,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: ${{ steps.rust.outputs.version }}
-      - name: ALSA and udev headers
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: ALSA and udev headers, Python 3.11 (tomllib)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev python3.11
       - name: Build the prebuilt game
-        run: python3 tools/prebuilt_game.py build prebuilt
+        run: python3.11 tools/prebuilt_game.py build prebuilt
       - name: Smoke test a starter mod against it
-        run: python3 tools/prebuilt_game.py smoke prebuilt
+        run: python3.11 tools/prebuilt_game.py smoke prebuilt
       - name: Archive
         run: |
           du -sh prebuilt
