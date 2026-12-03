@@ -68,7 +68,7 @@ pub fn mixins_from_source(on: bool) {
 
 /// Set by `horizon-native-build` (Zoof Launcher): mods made for another Horizon revision are tried
 /// on a developer version too. Its releases are a fork's commits, which no published mod pins.
-static TRY_OTHER_PINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static TRY_OTHER_PINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `horizon-native-build`: a developer version builds mods made for other revisions as a release
 /// builds the ones that fit it, the compile being the final check, instead of refusing them.
