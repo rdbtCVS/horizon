@@ -66,6 +66,16 @@ pub fn mixins_from_source(on: bool) {
     mixins_patch::FROM_SOURCE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Set by `horizon-native-build` (Zoof Launcher): mods made for another Horizon revision are tried
+/// on a developer version too. Its releases are a fork's commits, which no published mod pins.
+static TRY_OTHER_PINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `horizon-native-build`: a developer version builds mods made for other revisions as a release
+/// builds the ones that fit it, the compile being the final check, instead of refusing them.
+pub fn try_other_pins(on: bool) {
+    TRY_OTHER_PINS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Native mods use the SDK's optimized compilation settings.
 #[derive(
     Clone,
@@ -2177,16 +2187,29 @@ fn pipeline(
     let keys = horizon_release_sign::sdk_keys_for(backend::REPO);
     // A developer install's checkout has no published surface to test against: its mods are
     // made for it exactly. Any other build tests each mod made for another build (SDK design §10).
+    let mut fitted: Vec<String> = Vec::new();
     let sdk = if developer {
         if let Some(list) = mismatch(&mods, &revision) {
-            return Err(mismatch_error(&list).into());
+            if !TRY_OTHER_PINS.load(Ordering::Relaxed) {
+                return Err(mismatch_error(&list).into());
+            }
+            // No signed surface to judge them by: each is tried, and one that doesn't compile is
+            // switched off like a release's fitting mod that doesn't (`blame` below).
+            append_log(&trf(
+                "Made for other Horizon versions, tried on this one: {list}",
+                &[("list", &list)],
+            ))?;
+            fitted.extend(
+                mods.iter()
+                    .filter(|b| b.native().horizon != revision)
+                    .map(|b| b.manifest.id.clone()),
+            );
         }
         None
     } else {
         check_cancelled()?;
         Some(sdk_cache::index(&sdk_base, &revision, &keys).map_err(refused_unless_stopped)?)
     };
-    let mut fitted: Vec<String> = Vec::new();
     if let Some(sdk) = &sdk {
         progress(Step::Checking(projects.len()));
         let verdicts = judge_all(&projects, sdk, &sdk_base).map_err(|r| r.to_string())?;

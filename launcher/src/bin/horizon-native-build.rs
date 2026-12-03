@@ -156,6 +156,9 @@ fn run(args: Args) -> Result<PathBuf, String> {
     let tag = format!("developer-{}", &args.revision[..12]);
     install_base(&args, &tag)?;
     native_mods::headless::seed_source(&args.revision, &args.source)?;
+    // Zoof Launcher's builds are a fork's commits, which no published mod pins: try them all, and
+    // leave out the ones that don't compile.
+    native_mods::try_other_pins(true);
     native_mods::headless::build_client(
         &tag,
         &args.home,
