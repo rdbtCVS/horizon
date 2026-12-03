@@ -382,7 +382,7 @@ jobs:
         run: |
           cd dist
           sha256sum horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-source.tar.gz > SHA256SUMS
-          for f in horizon-sdk-*.tar.gz; do [ -f "$f" ] && sha256sum "$f" >> SHA256SUMS; done
+          for f in horizon-sdk-*.tar.gz; do if [ -f "$f" ]; then sha256sum "$f" >> SHA256SUMS; fi; done
           # Add SDK assets if present
           if [ -f sdk.json ]; then
             sha256sum sdk.json >> SHA256SUMS
