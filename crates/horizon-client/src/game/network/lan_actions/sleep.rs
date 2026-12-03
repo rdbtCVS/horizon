@@ -163,9 +163,11 @@ impl Game<'_> {
         }
     }
 
-    /// `SleepStatus.update`'s counts over the host's player and the guests:
-    /// the players not in spectator mode, how many are in bed, and how many
-    /// of those have slept 100 ticks.
+    /// `SleepStatus.update`'s counts over the host's player and the guests
+    /// placed in the level in place (`ServerLevel.updateSleepingPlayerList`
+    /// passes the level's own players: one in another dimension neither
+    /// sleeps nor holds the night here): the players not in spectator mode,
+    /// how many are in bed, and how many of those have slept 100 ticks.
     pub(in crate::game) fn sleep_counts(&self) -> (i64, i64, i64) {
         let (mut active, mut sleeping, mut deep) = (0i64, 0i64, 0i64);
         let mut count = |in_bed: bool, timer: u32| {
@@ -186,7 +188,7 @@ impl Game<'_> {
                 .hub
                 .guests
                 .iter()
-                .filter(|g| self.guest_counts_for_sleep(g))
+                .filter(|g| host.hub.here(g) && self.guest_counts_for_sleep(g))
             {
                 count(g.bed.is_some(), g.sleep_timer);
             }
