@@ -1,7 +1,8 @@
 name: zoof release
 # Builds Horizon releases for zoof-cmd/horizon from GitHub-hosted runners only.
 # Artifacts: horizon-linux-x86_64.tar.gz, horizon-windows-x64.zip (each with horizon-native-build), horizon-source.tar.gz,
-# horizon-sdk-linux-x86_64.tar.gz (the prebuilt game for native mods, when it builds), SHA256SUMS.
+# horizon-sdk-linux-x86_64.tar.gz and horizon-sdk-windows-x64.tar.gz (the prebuilt game for native mods, when they
+# build), SHA256SUMS.
 # Published to GitHub Releases with tag nightly-<YYYY-MM-DD>-<short-sha>.
 on:
   workflow_dispatch:
@@ -317,6 +318,51 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The same for Windows x64: an exact x86_64-pc-windows-gnu host toolchain (what horizon-native-build installs there)
+  # on a Windows runner, as upstream's prebuilt-game-build does. Optional like the Linux one.
+  sdk-windows:
+    name: sdk windows
+    runs-on: windows-latest
+    timeout-minutes: 150
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTC_WRAPPER: ''
+      RUSTC_WORKSPACE_WRAPPER: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read Rust version
+        id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}-x86_64-pc-windows-gnu
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Exact compiler host
+        run: |
+          rustc -vV | grep -Fx "host: x86_64-pc-windows-gnu"
+      - name: Build the prebuilt game
+        run: python tools/prebuilt_game.py build prebuilt
+      - name: Smoke test a starter mod against it
+        run: python tools/prebuilt_game.py smoke prebuilt
+      - name: Archive
+        run: |
+          mkdir -p dist
+          tar -czf dist/horizon-sdk-windows-x64.tar.gz prebuilt
+          ls -l dist/horizon-sdk-windows-x64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: horizon-sdk-windows-x64.tar.gz
+          path: dist/horizon-sdk-windows-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
   # ------------------------------------------------------------------------
   # 4) source: git archive of the commit (tools/, mods/horizon/src/test/java,
   #    crates/horizon-prepare, research-lock.json, LICENSE, LICENSES).
@@ -348,7 +394,7 @@ jobs:
   # ------------------------------------------------------------------------
   release:
     name: create release
-    needs: [build, source, sdk]
+    needs: [build, source, sdk, sdk-windows]
     if: always() && needs.build.result == 'success' && needs.source.result == 'success'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
