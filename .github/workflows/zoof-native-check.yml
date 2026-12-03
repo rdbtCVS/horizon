@@ -95,10 +95,10 @@ jobs:
         run: |
           du -sh prebuilt
           cat prebuilt/horizon-prebuilt.json
-          tar -cJf horizon-sdk-linux-x86_64.tar.xz prebuilt
-          ls -l horizon-sdk-linux-x86_64.tar.xz
+          tar -czf horizon-sdk-linux-x86_64.tar.gz prebuilt
+          ls -l horizon-sdk-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: horizon-sdk-linux-x86_64
-          path: horizon-sdk-linux-x86_64.tar.xz
+          path: horizon-sdk-linux-x86_64.tar.gz
           retention-days: 7
