@@ -1,6 +1,7 @@
 name: zoof release
 # Builds Horizon releases for zoof-cmd/horizon from GitHub-hosted runners only.
-# Artifacts: horizon-linux-x86_64.tar.gz, horizon-windows-x64.zip, horizon-source.tar.gz, SHA256SUMS (+ SDK if built).
+# Artifacts: horizon-linux-x86_64.tar.gz, horizon-windows-x64.zip (each with horizon-native-build), horizon-source.tar.gz,
+# horizon-sdk-linux-x86_64.tar.gz (the prebuilt game for native mods, when it builds), SHA256SUMS.
 # Published to GitHub Releases with tag nightly-<YYYY-MM-DD>-<short-sha>.
 on:
   workflow_dispatch:
@@ -12,6 +13,7 @@ on:
       - 'mods/**'
       - 'tools/**'
       - 'xtask/**'
+      - 'launcher/**'
       - 'research-lock.json'
       - '.github/workflows/zoof-release.yml'
 
@@ -175,13 +177,23 @@ jobs:
         run: |
           echo "HORIZON_VERSION=${{ steps.nightly.outputs.version }}" >> "$GITHUB_ENV"
           echo "HORIZON_NIGHTLY=${{ steps.nightly.outputs.nightly }}" >> "$GITHUB_ENV"
-      - name: ALSA and udev headers
+      - name: ALSA, udev and the launcher library's headers
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev libxkbcommon-dev \
+            libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libssl-dev libx11-dev \
+            libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libx11-xcb-dev pkg-config clang
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: zoof-${{ matrix.name }}
+          workspaces: |
+            . -> target
+            launcher -> target
           save-if: true
+      - name: Build horizon-native-build
+        # Horizon's native mod build without the launcher's window, for Zoof Launcher (launcher/src/bin).
+        run: cargo build --release --locked --manifest-path launcher/Cargo.toml --target ${{ matrix.target }} --bin horizon-native-build
       - name: Build game, horizon-ctl, horizon-prepare, horizon-server
         run: |
           cargo build --release --locked --target ${{ matrix.target }} \
@@ -239,6 +251,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked -p xtask -- package "$BIN/horizon-client${{ matrix.exe }}" "dist/${{ matrix.dir }}"
+          cp "launcher/target/${{ matrix.target }}/release/horizon-native-build${{ matrix.exe }}" "dist/${{ matrix.dir }}/"
           # Windows x64: fetch Microsoft's DXC (dxcompiler.dll) for integrated GPU shader compilation
           if [[ "${{ matrix.name }}" == "windows" ]]; then
             python tools/ci/fetch_dxc.py "dist/${{ matrix.dir }}"
@@ -260,6 +273,47 @@ jobs:
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 3
+
+  # ------------------------------------------------------------------------
+  # 3b) sdk: the prebuilt game native mods compile against (tools/prebuilt_game.py build), for
+  #     horizon-native-build: horizon-sdk-linux-x86_64.tar.gz. Optional: a release without it plays,
+  #     only native mods can't be built. Windows (x86_64-pc-windows-gnu, MinGW) is not built yet.
+  # ------------------------------------------------------------------------
+  sdk:
+    name: sdk linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    continue-on-error: true
+    env:
+      RUSTC_WRAPPER: ''
+      RUSTC_WORKSPACE_WRAPPER: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read Rust version
+        id: rust
+        run: echo "version=$(cat tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - name: ALSA and udev headers, Python 3.11 (tomllib)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev python3.11
+      - name: Build the prebuilt game
+        run: python3.11 tools/prebuilt_game.py build prebuilt
+      - name: Smoke test a starter mod against it
+        run: python3.11 tools/prebuilt_game.py smoke prebuilt
+      - name: Archive
+        run: |
+          mkdir -p dist
+          tar -czf dist/horizon-sdk-linux-x86_64.tar.gz prebuilt
+          ls -l dist/horizon-sdk-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: horizon-sdk-linux-x86_64.tar.gz
+          path: dist/horizon-sdk-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 3
 
@@ -294,7 +348,7 @@ jobs:
   # ------------------------------------------------------------------------
   release:
     name: create release
-    needs: [build, source]
+    needs: [build, source, sdk]
     if: always() && needs.build.result == 'success' && needs.source.result == 'success'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -328,6 +382,7 @@ jobs:
         run: |
           cd dist
           sha256sum horizon-linux-x86_64.tar.gz horizon-windows-x64.zip horizon-source.tar.gz > SHA256SUMS
+          for f in horizon-sdk-*.tar.gz; do if [ -f "$f" ]; then sha256sum "$f" >> SHA256SUMS; fi; done
           # Add SDK assets if present
           if [ -f sdk.json ]; then
             sha256sum sdk.json >> SHA256SUMS
@@ -350,7 +405,7 @@ jobs:
           cd dist
           ASSETS=()
           if [ -f sdk.json ]; then ASSETS+=("sdk.json"); fi
-          for f in runtime-*.tar.xz api-*.tar.xz engine-*.tar.xz build-data.tar.xz surface.json; do
+          for f in horizon-sdk-*.tar.gz runtime-*.tar.xz api-*.tar.xz engine-*.tar.xz build-data.tar.xz surface.json; do
             [ -f "$f" ] && ASSETS+=("$f")
           done
           echo "assets=${ASSETS[*]}" >> "$GITHUB_OUTPUT"

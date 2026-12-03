@@ -41,6 +41,8 @@ mod picker;
 mod prebuilt;
 pub mod prepare_first;
 pub mod sdk_cache;
+// Zoof Launcher: builds for another launcher (horizon-native-build).
+pub mod headless;
 
 pub use isolate::{LeftOut, Why};
 pub use picker::{Route, Routes};
