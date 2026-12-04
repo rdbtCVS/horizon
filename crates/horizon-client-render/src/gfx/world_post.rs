@@ -142,8 +142,8 @@ impl UpscalerBackend for TaaResources {
         };
         uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&uniform));
         let mut timing = timing;
-        // The upsample: this frame's picture at the output size, rebuilt from the
-        // jittered world with a Lanczos filter over the samples around it.
+        // The upsample: this frame's picture at the output size, each pixel the
+        // jittered world's sample nearest it and how near it was.
         {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: &taa.upsampled,

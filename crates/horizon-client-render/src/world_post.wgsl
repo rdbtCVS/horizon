@@ -113,12 +113,13 @@ fn luma2(c: vec3<f32>) -> f32 {
 }
 
 // TAA (`world_post.rs`): the temporal upscaler. It jitters the world's projection
-// by a sub-pixel offset each frame, rebuilds the picture at the output size from
-// the jittered frame (a Lanczos filter over the low-resolution samples, AMD's FSR
-// 2 mechanics) and blends it into a history reprojected through the depth buffer
-// and through the motion of what moves on its own. The history is clipped to the
-// neighbourhood of the low-resolution grid, so that what moved or appeared does
-// not ghost.
+// by a sub-pixel offset each frame, so that over a sequence of jitters the
+// low-resolution samples land all over each output pixel, and gathers them into
+// a history at the output size reprojected through the depth buffer and through
+// the motion of what moves on its own. Each frame, an output pixel takes the
+// sample nearest it, weighted by how near (AMD's FSR 2 mechanics); the history
+// is clipped to the neighbourhood of the low-resolution grid, so that what moved
+// or appeared does not ghost.
 //
 // Three passes: the upsample rebuilds this frame's picture, the accumulation
 // blends it into the history, and RCAS sharpens the result.
@@ -159,58 +160,48 @@ fn jitter_pixels() -> vec2<f32> {
     return taa.jitter.xy * taa.sizes.xy * vec2(0.5, -0.5);
 }
 
-// This frame's picture at the output size: the low-resolution frame rebuilt with
-// a Lanczos filter over the samples around the pixel's place in it, and the
-// weight that goes with it (how much of this frame's sample the pixel took).
+// This frame's picture at the output size: for each output pixel, the frame's
+// sample nearest it, and the weight that goes with it (how near it was).
+// Gathering the nearest samples over the jitters converges on the scene
+// averaged over the pixel; a filter over several samples (Lanczos) measured
+// softer and noisier on the blocky textures, its ringing never averaging out.
 @fragment fn fs_upsample(in: PostOut) -> @location(0) vec4<f32> {
     let render_size = taa.sizes.xy;
     let output_size = taa.sizes.zw;
     let last = vec2<i32>(render_size) - 1;
     // The output pixel's place in the low-resolution frame, in its pixels.
     let src = in.clip.xy * render_size / output_size;
-    // The samples around it: the three before and after.
     let base = floor(src);
-    // The kernel narrows as the upscale grows: the samples are further apart in
-    // the scene's pixels, and the filter follows them.
-    let kernel = min(1.99, output_size.x / render_size.x);
     let jitter = jitter_pixels();
     // Where the samples of the frame really are: the sample at `base` shows the
-    // scene half a pixel off the centre, less the jitter. The window of three
-    // shifts a whole sample when that lands past the pixel, so that the samples
-    // around it are the ones nearest (AMD's FSR 2).
+    // scene half a pixel off the centre, less the jitter. The 2x2 window shifts
+    // a whole sample when that lands past the pixel, so that it holds the
+    // nearest sample.
     let unjittered = base + 0.5 - jitter;
     let offset_tl = vec2<f32>(
-        select(-1.0, -2.0, unjittered.x > src.x),
-        select(-1.0, -2.0, unjittered.y > src.y));
+        select(0.0, -1.0, unjittered.x > src.x),
+        select(0.0, -1.0, unjittered.y > src.y));
     var colour = vec3(0.0);
-    var weight = 0.0;
-    var lo = vec3(1e30);
-    var hi = vec3(-1e30);
-    for (var row = 0; row < 3; row = row + 1) {
-        for (var col = 0; col < 3; col = col + 1) {
+    var nearest = 1e30;
+    for (var row = 0; row < 2; row = row + 1) {
+        for (var col = 0; col < 2; col = col + 1) {
             let at = base + offset_tl + vec2<f32>(f32(col), f32(row));
             let on_screen = all(at >= vec2(0.0)) && all(at <= render_size - 1.0);
-            let q = clamp(vec2<i32>(at), vec2(0), last);
-            let c = textureLoad(world, q, 0).rgb;
-            // The sample shows the scene at `at + 0.5 - jitter`: how far that is
-            // from this pixel's place is the filter's distance.
+            // The sample shows the scene at `at + 0.5 - jitter`.
             let offset = (at + 0.5 - jitter) - src;
-            let w = select(0.0, lanczos2(dot(offset * kernel, offset * kernel)), all(on_screen));
-            colour += c * w;
-            weight += w;
-            lo = min(lo, c);
-            hi = max(hi, c);
+            let square = dot(offset, offset);
+            if (on_screen && square < nearest) {
+                colour = textureLoad(world, clamp(vec2<i32>(at), vec2(0), last), 0).rgb;
+                nearest = square;
+            }
         }
     }
-    if (weight <= 1e-6) {
-        // Nothing to rebuild the pixel from: the sample nearest it.
-        let q = clamp(vec2<i32>(floor(src + 0.5)), vec2(0), last);
-        return vec4(textureLoad(world, q, 0).rgb, 0.0);
-    }
-    // The average of the samples, kept inside their range (no fireflies), and the
-    // weight of the frame's sample: a whole sequence of jitters adds up to one.
-    let area = output_size.x * output_size.y / (render_size.x * render_size.y);
-    return vec4(clamp(colour / weight, lo, hi), weight * area);
+    // The frame's weight at this pixel: the Lanczos weight of the nearest
+    // sample's distance in output pixels, so a sample right on the pixel counts
+    // fully and one between pixels less.
+    let scale = output_size.x / render_size.x;
+    let confidence = lanczos2(nearest * scale * scale);
+    return vec4(colour, clamp(confidence, 0.1, 1.0));
 }
 
 // The history, sampled where the pixel was last frame: Catmull-Rom over 5
@@ -272,9 +263,10 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let uv = (vec2<f32>(p) + 0.5) / out_size;
     // This frame's picture at this pixel, and the weight of its sample.
     let current = textureLoad(upsampled, p, 0);
-    let w = clamp(current.a, 0.25, 1.0);
-    // The low-resolution pixel this output pixel shows.
-    let low = floor(uv * render_size);
+    let w = current.a;
+    // The low-resolution pixel that shows this output pixel's place: the jitter
+    // moved the scene by `jitter_pixels` in the frame.
+    let low = floor(uv * render_size + jitter_pixels());
     // The neighbourhood of the low-resolution grid around it: the history is
     // clipped to it.
     var lo = vec3(1e30);
@@ -317,7 +309,7 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     // narrower under motion, where the history is resampled every frame.
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
-    let gamma = mix(2.5, 1.5, moving);
+    let gamma = mix(1.25, 0.75, moving);
     let box_lo = max(lo, mean - gamma * sigma);
     let box_hi = min(hi, mean + gamma * sigma);
     let clipped = from_ycocg(clip_box(past, box_lo, box_hi));
