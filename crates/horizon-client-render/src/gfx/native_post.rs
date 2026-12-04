@@ -3048,8 +3048,9 @@ api = \"0.2\"
     }
 
     /// A pack without `[[post]]` shows the player's TAA when the renderer hands it TAA's
-    /// history (#16126): the first frame after a reset is the world exactly, and the next,
-    /// drawn with another jitter that moved the edge a pixel, comes out blended with it.
+    /// history (#16126): the first frame after a reset is the world rebuilt at its own
+    /// size (the filter softens the edge, the rest is the world's), and the next, drawn
+    /// with another jitter that moved the edge a pixel, comes out blended with it.
     #[test]
     fn a_pack_without_a_chain_shows_the_world_through_taa() {
         use glam::{DVec3, Mat4};
@@ -3123,7 +3124,19 @@ api = \"0.2\"
             read_screen(&device, &queue, encoder, &screen, SIZE)
         };
         let first = staircase(SIZE, 0);
-        assert_eq!(show(&first), first, "the reset frame is the world");
+        let shown = show(&first);
+        // The picture is rebuilt at the world's size: away from the edge it is the
+        // world's own, on it the filter's.
+        for (i, (got, want)) in shown.chunks(4).zip(first.chunks(4)).enumerate() {
+            let (x, y) = (i % SIZE as usize, i / SIZE as usize);
+            if x + 3 <= y || y + 3 <= x {
+                assert_eq!(got[0], want[0], "the flat world changed at {x},{y}");
+            }
+        }
+        assert!(
+            shown.chunks(4).any(|p| (16..=239).contains(&p[0])),
+            "the filter left the edge as it was: {shown:?}"
+        );
         let next = show(&staircase(SIZE, 1));
         let blended = next
             .chunks(4)
