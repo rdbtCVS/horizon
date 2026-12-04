@@ -4,10 +4,25 @@
 //! GIF), scaled down and stored as a PNG the UI draws; the cache is kept under [`MAX_CACHE`] by
 //! dropping the oldest files. After [`FRESH`] an image is asked for again with its server's
 //! validators (`If-None-Match`, `If-Modified-Since`): unchanged, it costs one small answer.
+use crate::mirror_catalog::Binding;
 use sha1::{Digest, Sha1};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// The registry's own hosts, whose icons a signed mirror catalog may serve ([`path_by`]).
+const REGISTRY: [&str; 2] = [
+    "https://horizon-rust.github.io/horizon-mods/",
+    "https://ludovic111.github.io/horizon-mods/",
+];
+
+/// The catalog an image of `url` may come from: asked (by `ask`) only for the registry's icons.
+fn catalog_for(url: &str, ask: impl FnOnce() -> Binding) -> Binding {
+    match REGISTRY.iter().any(|host| url.starts_with(host)) {
+        true => ask(),
+        false => Binding::Unbound,
+    }
+}
 
 /// Hosts images may come from.
 const HOSTS: [&str; 7] = [
@@ -50,14 +65,63 @@ pub fn refuse(url: &str) -> Option<&'static str> {
     None
 }
 
-/// Where the image of `url` scaled to `size` is kept.
+/// Where the image of `url` scaled to `size` is kept, by the catalog in use already held (never
+/// asking the network): [`path_by`].
 pub fn path(home: &Path, url: &str, size: u32) -> PathBuf {
+    let catalog = catalog_for(url, crate::mirror_catalog::held);
+    path_by(home, url, size, &catalog)
+}
+
+/// Where the image of `url` scaled to `size` is kept while `catalog` is in use: the copy of an
+/// address it lists (the registry's icons while GitHub hides them) in that catalog commit's own
+/// folder (`catalog/<generation>/`), which a later commit never reads, so an icon it withdrew or
+/// replaced is never shown again; any other in the cache itself.
+fn path_by(home: &Path, url: &str, size: u32, catalog: &Binding) -> PathBuf {
     let hash: String = Sha1::digest(url.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    dir(home).join(format!("{hash}-{size}.png"))
+    let name = format!("{hash}-{size}.png");
+    match generation_by(url, catalog) {
+        Some(generation) => dir(home).join(CATALOG).join(generation).join(name),
+        None => dir(home).join(name),
+    }
 }
+
+/// The catalog commit whose folder keeps the image of `url` while `catalog` is in use
+/// ([`path_by`]): its generation when it lists `url`; None for the cache itself.
+fn generation_by(url: &str, catalog: &Binding) -> Option<String> {
+    match catalog {
+        Binding::Bound(catalog) if catalog.object(url).is_some() => {
+            Some(crate::mirror_catalog::generation_name(&catalog.digest))
+        }
+        _ => None,
+    }
+}
+
+/// [`generation_by`] by the catalog in use already held (never asking the network): what the UI
+/// keys the image of `url` by, so one a later catalog commit withdrew or replaced is asked for
+/// again, never shown from what an earlier one gave.
+pub fn generation(url: &str) -> Option<String> {
+    generation_by(url, &catalog_for(url, crate::mirror_catalog::held))
+}
+
+/// The catalog in use already held, read once for the keys of many images ([`generation_in`]).
+#[derive(Clone)]
+pub struct Held(Binding);
+
+/// [`Held`] now.
+pub fn held() -> Held {
+    Held(crate::mirror_catalog::held())
+}
+
+/// [`generation`] by the catalog `held`.
+pub fn generation_in(url: &str, held: &Held) -> Option<String> {
+    generation_by(url, &catalog_for(url, || held.0.clone()))
+}
+
+/// The folder of each catalog commit's copies ([`path_by`]).
+const CATALOG: &str = "catalog";
 
 /// The image if it is cached already.
 pub fn cached(home: &Path, url: &str, size: u32) -> Option<PathBuf> {
@@ -83,7 +147,32 @@ fn validators(image: &Path) -> PathBuf {
 /// fetched (with the cached one's validators: an unchanged one is kept), decoded, scaled and
 /// stored.
 pub fn fetch(home: &Path, url: &str, size: u32) -> Result<PathBuf, String> {
-    let target = path(home, url, size);
+    // One catalog commit for the whole fetch: where it is kept and what serves it.
+    let catalog = catalog_for(url, crate::mirror_catalog::binding);
+    fetch_by(home, url, size, &catalog)
+}
+
+/// [`fetch`] for the UI, which asked for the image of `url` while the catalog commit keeping it
+/// was `generation` ([`generation`]): nothing is fetched or stored once the catalog in use keeps
+/// it for another, and the UI asks again by the newer one.
+pub fn fetch_for(
+    home: &Path,
+    url: &str,
+    size: u32,
+    generation: Option<&str>,
+) -> Result<PathBuf, String> {
+    let catalog = catalog_for(url, crate::mirror_catalog::binding);
+    if generation_by(url, &catalog).as_deref() != generation {
+        return Err(format!(
+            "{url}: Horizon's mirror catalog changed since it was asked for"
+        ));
+    }
+    fetch_by(home, url, size, &catalog)
+}
+
+/// [`fetch`] with the catalog in use given.
+fn fetch_by(home: &Path, url: &str, size: u32, catalog: &Binding) -> Result<PathBuf, String> {
+    let target = path_by(home, url, size, catalog);
     let cached = target.is_file();
     if cached && !stale(home, url, size) {
         return Ok(target);
@@ -102,7 +191,21 @@ pub fn fetch(home: &Path, url: &str, size: u32) -> Result<PathBuf, String> {
             request = request.set("If-Modified-Since", modified);
         }
     }
-    let response = request.call().map_err(|e| format!("{url}: {e}"))?;
+    let response = match request.call() {
+        Err(ureq::Error::Status(404, response)) => {
+            let copy = crate::release_mirror::frozen_copy_by(
+                crate::mirror_catalog::object_copy_by(catalog, url),
+                url,
+                crate::release_mirror::frozen_copy_built_in,
+            );
+            match copy? {
+                Some(bytes) => return store_at(home, &target, url, size, &bytes),
+                None => Err(ureq::Error::Status(404, response)),
+            }
+        }
+        other => other,
+    }
+    .map_err(|e| format!("{url}: {e}"))?;
     if cached && response.status() == 304 {
         // Unchanged: fresh for another while.
         let _ = fs::File::options()
@@ -125,13 +228,38 @@ pub fn fetch(home: &Path, url: &str, size: u32) -> Result<PathBuf, String> {
     if bytes.len() as u64 > MAX_DOWNLOAD {
         return Err(format!("{url}: larger than {} MB", MAX_DOWNLOAD >> 20));
     }
-    let stored = store(home, url, size, &bytes)?;
+    let stored = store_at(home, &target, url, size, &bytes)?;
     let _ = fs::write(validators(&stored), tags);
     Ok(stored)
 }
 
 /// Decodes `bytes`, scales them to fit `size` and writes the PNG.
 pub fn store(home: &Path, url: &str, size: u32, bytes: &[u8]) -> Result<PathBuf, String> {
+    store_at(home, &path(home, url, size), url, size, bytes)
+}
+
+/// [`store`] at `target` ([`path_by`]). A catalog commit's copy goes in its folder only while that
+/// commit is the one committed, and the other commits' folders then go: what they served is
+/// withdrawn or replaced. A store that comes late for an earlier commit writes nothing and removes
+/// nothing, so it never undoes the newer one's.
+fn store_at(
+    home: &Path,
+    target: &Path,
+    url: &str,
+    size: u32,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let folder = target.parent().unwrap_or(home);
+    let catalogs = dir(home).join(CATALOG);
+    let of_commit = folder.parent() == Some(catalogs.as_path());
+    if of_commit
+        && crate::mirror_catalog::committed_generation().as_deref()
+            != folder.file_name().and_then(|n| n.to_str())
+    {
+        return Err(format!(
+            "{url}: Horizon's mirror catalog changed since it was fetched"
+        ));
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
@@ -146,16 +274,46 @@ pub fn store(home: &Path, url: &str, size: u32, bytes: &[u8]) -> Result<PathBuf,
     } else {
         decoded
     };
-    let target = path(home, url, size);
-    let folder = dir(home);
-    fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let part = target.with_extension("part");
     scaled
         .save_with_format(&part, image::ImageFormat::Png)
         .map_err(|e| format!("{}: {e}", part.display()))?;
-    fs::rename(&part, &target).map_err(|e| format!("{}: {e}", target.display()))?;
-    prune(&folder, MAX_CACHE);
-    Ok(target)
+    fs::rename(&part, target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if of_commit {
+        drop_other_commits(&catalogs, folder);
+    }
+    prune(folder, MAX_CACHE);
+    Ok(target.to_owned())
+}
+
+/// Removes every catalog commit's folder in `catalogs` but `folder`, only while `folder` is the
+/// commit committed now, asked again here: one committed while an image was decoded keeps its
+/// folder, and the store that came late removes nothing. Under the lock commits take, so none
+/// lands between that question and the removal (nothing is pruned when the lock can't be had).
+fn drop_other_commits(catalogs: &Path, folder: &Path) {
+    let Ok(_commits) = crate::mirror_catalog::publication() else {
+        return;
+    };
+    let committed = crate::mirror_catalog::committed_generation();
+    if committed.as_deref() != folder.file_name().and_then(|n| n.to_str()) {
+        return;
+    }
+    #[cfg(test)]
+    BEFORE_REMOVAL.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
+    for other in fs::read_dir(catalogs).into_iter().flatten().flatten() {
+        if other.path() != folder {
+            let _ = fs::remove_dir_all(other.path());
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by [`drop_other_commits`] on its thread once it read the commit committed now, before it
+    /// removes anything.
+    static BEFORE_REMOVAL: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Drops the oldest files until the folder holds at most `max` bytes.
@@ -375,6 +533,153 @@ mod tests {
         assert!(refuse("http://cdn.modrinth.com/data/x/icon.png").is_some());
         assert!(refuse("https://cdn.modrinth.com.evil.example/x.png").is_some());
         assert!(refuse("https://example.com/x.png").is_some());
+    }
+
+    /// A registry icon a catalog commit served is kept for that commit alone: one that withdraws it
+    /// (or lists another copy) never shows the kept one again, and the earlier commit's copies go
+    /// with the next one it stores.
+    #[test]
+    fn a_catalog_icon_is_kept_for_its_commit_alone() {
+        use crate::mirror_catalog::{Catalog, Loaded, Object, IN_TEST};
+        let home = std::env::temp_dir().join(format!("horizon-icons-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let url = "https://horizon-rust.github.io/horizon-mods/icons/x.png";
+        // An image of another source never asks the catalog.
+        assert_eq!(
+            catalog_for("https://cdn.modrinth.com/x.png", || unreachable!()),
+            Binding::Unbound
+        );
+        let commit = |digest: &str, listed: &[&str]| -> Binding {
+            let catalog = Catalog {
+                seq: 1,
+                issued_at: "2026-12-04T00:00:00Z".into(),
+                bases: Vec::new(),
+                releases: Vec::new(),
+                objects: listed
+                    .iter()
+                    .map(|url| Object {
+                        url: url.to_string(),
+                        path: format!("objects/{}", "a".repeat(64)),
+                        size: 1,
+                        sha256: "a".repeat(64),
+                    })
+                    .collect(),
+            };
+            let loaded = Loaded::taken(catalog, "https://m.test", digest.repeat(64));
+            let bound = Binding::Bound(std::sync::Arc::new(loaded));
+            IN_TEST.with(|c| *c.borrow_mut() = bound.clone());
+            bound
+        };
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let a = commit("a", &[url]);
+        let kept = store(&home, url, ICON, &png).unwrap();
+        assert_eq!(cached(&home, url, ICON), Some(kept.clone()));
+        // The UI keys it by the commit that keeps it.
+        assert_eq!(generation(url), Some("a".repeat(12)));
+        assert_eq!(generation("https://cdn.modrinth.com/x.png"), None);
+        // Withdrawn: not shown, and asked for by another key.
+        commit("b", &[]);
+        assert_eq!(cached(&home, url, ICON), None);
+        assert_eq!(generation(url), None);
+        // Listed again by a later commit: its own copy, fetched anew.
+        commit("c", &[url]);
+        assert_eq!(cached(&home, url, ICON), None);
+        assert_eq!(generation(url), Some("c".repeat(12)));
+        let again = store(&home, url, ICON, &png).unwrap();
+        assert_ne!(again, kept);
+        assert!(!kept.exists(), "the earlier commit's copies go");
+        // A fetch the UI asked for under the first commit comes late: nothing is fetched, and a
+        // store for that commit writes nothing and leaves the newer copy.
+        let first = Some("a".repeat(12));
+        assert!(fetch_for(&home, url, ICON, first.as_deref()).is_err());
+        let late = store_at(&home, &path_by(&home, url, ICON, &a), url, ICON, &png);
+        assert!(late.is_err());
+        assert!(!kept.exists());
+        assert!(
+            again.exists(),
+            "a late store never removes the newer commit's copies"
+        );
+        // A commit lands while an image for the one before is decoded: its folder is kept.
+        let earlier = again.parent().unwrap().with_file_name("a".repeat(12));
+        fs::create_dir_all(&earlier).unwrap();
+        commit("d", &[url]);
+        drop_other_commits(earlier.parent().unwrap(), again.parent().unwrap());
+        assert!(again.exists() && earlier.exists());
+        // Its own store then removes the folders of the commits before it.
+        let newest = store(&home, url, ICON, &png).unwrap();
+        assert!(newest.exists() && !again.exists() && !earlier.exists());
+        IN_TEST.with(|c| *c.borrow_mut() = Binding::Unbound);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// Pruning is serialized with catalog commits: while one holds the commit lock, no folder is
+    /// removed; then the commit lock is held from the check of the commit committed now to the
+    /// removal, and only the folders of the other commits go.
+    #[test]
+    fn pruning_waits_for_a_commit_in_progress() {
+        use crate::mirror_catalog::{publication, Catalog, Loaded, IN_TEST, STORE_IN_TEST};
+        use std::time::Duration;
+        let home = std::env::temp_dir().join(format!("horizon-icon-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let store = home.join("catalog");
+        fs::create_dir_all(&store).unwrap();
+        let catalogs = home.join("catalogs");
+        let (kept, older) = (catalogs.join("e".repeat(12)), catalogs.join("d".repeat(12)));
+        fs::create_dir_all(&kept).unwrap();
+        fs::create_dir_all(&older).unwrap();
+        let catalog = Catalog {
+            seq: 1,
+            issued_at: "2026-12-04T00:00:00Z".into(),
+            bases: Vec::new(),
+            releases: Vec::new(),
+            objects: Vec::new(),
+        };
+        let loaded = Loaded::taken(catalog, "https://m.test", "e".repeat(64));
+        let bound = Binding::Bound(std::sync::Arc::new(loaded));
+        STORE_IN_TEST.with(|s| *s.borrow_mut() = Some(store.clone()));
+        let commit = publication().unwrap();
+        let (pruned, done) = std::sync::mpsc::channel();
+        let (waiting, waiter) = std::sync::mpsc::channel();
+        let pruning = {
+            let (catalogs, kept) = (catalogs.clone(), kept.clone());
+            std::thread::spawn(move || {
+                IN_TEST.with(|c| *c.borrow_mut() = bound);
+                STORE_IN_TEST.with(|s| *s.borrow_mut() = Some(store.clone()));
+                let between = move || {
+                    let (taken, took) = std::sync::mpsc::channel();
+                    let store = store.clone();
+                    let committing = std::thread::spawn(move || {
+                        STORE_IN_TEST.with(|s| *s.borrow_mut() = Some(store));
+                        let _commit = publication().unwrap();
+                        let _ = taken.send(());
+                    });
+                    waiting.send(committing).unwrap();
+                    let landed = took.recv_timeout(Duration::from_millis(200));
+                    assert!(
+                        landed.is_err(),
+                        "committed between the check and the removal"
+                    );
+                };
+                BEFORE_REMOVAL.with(|hook| *hook.borrow_mut() = Some(Box::new(between)));
+                drop_other_commits(&catalogs, &kept);
+                pruned.send(()).unwrap();
+            })
+        };
+        // Longer than the wait between the check and the removal, so a pruning that took no lock
+        // ends within it.
+        let early = done.recv_timeout(Duration::from_secs(1));
+        assert!(early.is_err(), "pruned while a commit held the lock");
+        assert!(older.exists());
+        drop(commit);
+        pruning.join().unwrap();
+        // The commit that waited took the lock once the removal was done.
+        waiter.recv().unwrap().join().unwrap();
+        assert!(kept.exists() && !older.exists());
+        STORE_IN_TEST.with(|s| *s.borrow_mut() = None);
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
