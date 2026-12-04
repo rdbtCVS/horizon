@@ -337,6 +337,7 @@ fn a_corrupt_or_foreign_copy_is_ignored() {
         etag: "\"x\"".into(),
         saved: T0,
         body: list("x"),
+        mirror: false,
     };
     fs::write(
         cache.join(cache_name(RELEASES)),
@@ -441,4 +442,80 @@ fn a_network_only_read_never_answers_from_the_kept_copy() {
     );
     assert_eq!(kept.unwrap(), Some(list("new")));
     let _ = fs::remove_dir_all(cache);
+}
+
+/// A local server that answers every request with an empty release list, and counts them.
+fn counting_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/releases.json", listener.local_addr().unwrap());
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.read(&mut [0; 4096]);
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+            );
+        }
+    });
+    (url, served)
+}
+
+/// The mirror's `releases.json` is asked for only while GitHub hides Horizon: with the gate
+/// showing it, no request goes out; hidden again, the list is read.
+#[test]
+fn the_mirror_release_list_is_not_asked_for_once_github_shows_horizon() {
+    use crate::release_mirror::Gate;
+    use std::sync::atomic::Ordering;
+    let (url, served) = counting_server();
+    crate::mirror_catalog::GATE_IN_TEST.with(|g| g.set(Gate::Visible));
+    let shown = mirror_index(&url);
+    crate::mirror_catalog::GATE_IN_TEST.with(|g| g.set(Gate::Hidden));
+    assert!(matches!(&shown, Answer::Failed(e) if e.contains("not asked")));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(mirror_index(&url), Answer::Fresh(body, None) if body == serde_json::json!([]))
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+}
+
+/// The worker asks again before it sends: a gate that turns between the caller's ask and the
+/// worker's start sends nothing.
+#[test]
+fn a_request_worker_asks_the_gate_again_before_it_sends() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (url, served) = counting_server();
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let asks = asked.clone();
+    // Yes to the caller, no to the worker.
+    let may = move || asks.fetch_add(1, Ordering::SeqCst) == 0;
+    let answer = call_while(ureq::AgentBuilder::new().build().get(&url), &url, may);
+    assert!(matches!(&answer, Err(Answer::Failed(e)) if e.contains("not asked")));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+}
+
+/// `HORIZON_GITHUB_MIRROR` names Kira's mirror, or turns it off when empty; a value that isn't
+/// Unicode text, or has a query, is refused with a message naming it, never taken for unset.
+#[test]
+fn a_github_mirror_address_the_launcher_cant_read_is_refused() {
+    assert_eq!(mirror_base_of(None), Ok(MIRROR.to_owned()));
+    assert_eq!(mirror_base_of(Some("".into())), Ok(String::new()));
+    assert_eq!(
+        mirror_base_of(Some("https://kira.example/github/".into())),
+        Ok("https://kira.example/github".to_owned())
+    );
+    for bad in [
+        crate::backend::release_mirror_tests::not_unicode(),
+        "https://kira.example/github?token=1".into(),
+    ] {
+        let refused = mirror_base_of(Some(bad)).unwrap_err();
+        assert!(refused.contains("HORIZON_GITHUB_MIRROR"), "{refused}");
+    }
 }
