@@ -321,6 +321,99 @@ Horizon's own releases are read through Kira's read-only mirror
 off); when both fail the last saved answer is used, else the error names both. The release files
 themselves come from their download links, which that limit doesn't cover.
 
+While GitHub hides Horizon's repository from signed-out visitors (its page answers 404, as since
+2026-11-24), the release list, releases by tag and the signed release files (checksums, signatures,
+game archives, the mod SDK) come from Horizon's download mirror instead
+(`https://dl.playhorizon.dev`, `<tag>/<file>` and `releases.json`; `HORIZON_RELEASE_MIRROR` replaces
+it, empty turns it off). The mirror serves only the releases the launcher lists (`RELEASES` in
+`launcher/src/release_mirror.rs`): the Nightly of 2026-11-22 (f1bb66f), v0.2.97 and that Nightly's
+mod SDK. The launcher carries GitHub's own `SHA256SUMS` and signature of each
+(`launcher/release-mirror/`), and every file read from the mirror must be one of those or match its
+entry in them, whichever source gave the checksums an install checks against. Any other release it
+lists, also in an answer saved earlier, is ignored, and no other file is read from it, so it can't
+present an older or newer build, signed or not; everything from it is still checked against the
+built-in release keys like a download from GitHub. Official launcher updates never come from it.
+While GitHub shows the repository, GitHub's answer is the only one.
+
+A stopgap mirror launcher (`launcher@X.Y.Z-mirror.N`) can update itself from the mirror while
+GitHub hides the repository (`launcher/src/mirror_update.rs`):
+- **Who takes one.** Only a mirror launcher, and only a newer mirror launcher of its own version:
+  `X.Y.Z-mirror.N` while it runs `X.Y.Z-mirror.M`, `N > M`. An official launcher never reads the
+  mirror's launchers. The mirror's `launchers.json` lists them; it is kept out of `releases.json`,
+  which older launchers read.
+- **What it installs.** It installs one only when the release's `SHA256SUMS` is signed for exactly
+  that tag by a mirror launcher key (`launcher/release-mirror/mirror-launcher-keys.txt`). Those keys
+  are not release keys and approve nothing else. Their private key is held apart from the mirror.
+  The download stops as soon as it is longer than its listed size (512 MB at most), so a mirror
+  can't fill the disk before the file is checked.
+- **Official launchers win.** GitHub's launcher releases (or a saved copy of them) are looked at
+  as well, and the newest of both is the update: a `-mirror` pre-release sorts below the release of
+  its version, so an official launcher of that version or later always wins. A mirror tag this
+  launcher may not take is left out of every list first, so it never stands in front of one.
+- **Only while GitHub hides Horizon.** A downloaded mirror launcher waits until the window closes
+  and then installs itself: the window starts the downloaded build, not the file in place, and
+  tells it which launcher it replaces. Under the update lock it asks GitHub again, checks the
+  download again, and then applies the same rule to the launcher in place (an official launcher or
+  another version's build may have been put there meanwhile). It replaces exactly the file it read:
+  if that file's bytes change before the replacement (a launcher copied over it by hand), nothing
+  is replaced. If any of this fails, the update is dropped without a word, `horizon-launcher
+  update` fails saying why, and the next check takes GitHub's. Official updates are still
+  installed by the launcher in place.
+
+Mods use the same mirror while GitHub hides the repository. Each of these files is fetched from
+GitHub first, and the mirror's copy is used only when GitHub answers 404:
+- the registry's index, icons and screenshots (`mods/pages/`);
+- the registry's files (`mods/releases/<tag>/<file>`);
+- the source archives a native build downloads: horizon-mixins at the pinned tool commit, and
+  Horizon at the listed SDK's commit (`source/<repo>/<commit>.tar.gz`).
+
+Only the copies listed in `launcher/release-mirror/frozen.txt` are used. That table holds each
+object's key, size and SHA-256, taken at horizon-mods `edad6b6` when this launcher was built. Each
+copy is read whole, and it is used only if it has exactly that size and SHA-256. No other address is
+ever asked of the mirror, and a game or SDK file from it stops at 512 MB. A registry file is still checked against the index like any download.
+The index kept for when the registry can't be reached keeps the mirror's copy in a file of its own
+(`mod-browser/horizon-index.mirror.json`), never in GitHub's, which the game shares. That copy stands
+in only for a launcher whose table lists its SHA-256, only while GitHub hides the repository (asked
+as usual; before play only a remembered answer counts), and only when it is newer than GitHub's
+copy. Otherwise GitHub's copy is used, and the mirror's is deleted unless the only reason is that
+GitHub's state isn't known. With the mirror turned off (`HORIZON_RELEASE_MIRROR` set empty), only
+GitHub's copy is read. An index read from the mirror in the last ten minutes is used again only
+while the mirror is on and GitHub is known to hide the repository; otherwise it is read anew.
+
+**The signed catalog** (`launcher/src/mirror_catalog.rs`) lets new content reach mirror launchers
+without a launcher rebuild:
+- **What it lists:** game builds of our own (`nightly-<date>-<commit>-mirror.<n>`, never an
+  official tag or version), their mod SDKs, the mixins tool's release, and more registry and source
+  files by address. Our builds are the game update like a Nightly and install as their own tag.
+- **Signature:** `catalog.json` at the mirror's root counts only when `catalog.json.sig` holds a
+  signature over `horizon mirror catalog v1\n` and its bytes by a mirror key, the same list that
+  signs mirror launchers. A release or launcher signature never passes for it, nor the reverse.
+- **Seq:** its `seq` only rises. A catalog is used only once its seq, its SHA-256 and its bytes
+  are committed together in the launcher's data folder (`mirror-catalog/`, under a lock; no lock,
+  no catalog). An older one, or the same seq with other bytes, is refused, even after its key is
+  taken off the list. A record there that can't be read or doesn't parse refuses every catalog
+  until it is removed.
+- **What it offers:** our game builds are offered only from the catalog in use, never from the
+  release list the mirror serves.
+- **What every file must be:** each is listed with its relative path, size and SHA-256. A read stops
+  at the listed size and is refused unless the SHA-256 holds. A game build's, SDK's or tool's
+  files are checked against those instead of a release signature. Nothing unlisted is ever asked
+  for. Files come from the base the catalog was read from, then from the catalog's own `bases`.
+- **What it can't change:** the built-in table stays the floor:
+  - no built-in tag, no build dated 2026-11-22 or earlier, one build per date;
+  - no built-in path with other bytes;
+  - the registry's index is the only built-in address it may give newer bytes. Once it does, the
+    built-in copy is never the fallback, so the newer index's takedowns hold. While the index it
+    names can't be read, nothing from the registry is installed or turned on.
+- **Native builds:** a catalog's SDK, mixins tool and source serve only our game builds, and only
+  while the catalog in use lists them. They are kept apart (`-mirror` folders); an official build
+  never uses them.
+- **Only through the gate:** read and used only while the gate is open (`release_mirror::gate_open`,
+  the one place that rule lives).
+- **Tools:** `horizon-launcher mirror-catalog` shows the catalog in use, and `--verify` checks a
+  staged one. The publishing tools and their runbook are in `tools/mirror/`. They build each
+  catalog on the signer's own record of the last one published, never on the mirror's copy.
+
 It also updates itself from GitHub releases tagged `launcher@X.Y.Z` (the game's are `nightly`, and
 `vX.Y.Z` before 2026-10-28; neither is ever taken for the other). Before 0.2 they were `launcher-vX.Y.Z` and `vYYYY.MM.DD`:
 every 0.2 tag counts as newer than all of those ([docs/versioning.md](../docs/versioning.md)). It downloads the new build, checks it

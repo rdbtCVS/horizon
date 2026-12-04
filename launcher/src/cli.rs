@@ -705,6 +705,17 @@ enum Cmd {
     },
     /// Download and install a release (a tag such as v2026.10.13, or "latest")
     Install { tag: String },
+    /// The signed catalog of Horizon's download mirror in use, or why there is none
+    #[command(hide = true)]
+    MirrorCatalog {
+        /// Check a staged catalog.json instead, as this launcher would take it: its signature,
+        /// its rules, and every file it lists that the folder holds
+        #[arg(long)]
+        verify: Option<std::path::PathBuf>,
+        /// With --verify: the seq last published, which it must be above
+        #[arg(long, default_value_t = 0)]
+        above: u64,
+    },
     /// Install a local unsigned developer build from a trusted checkout
     #[command(about = tr("Install a local unsigned developer build from a trusted checkout"), after_help = tr("Example: horizon-launcher developer-install CHECKOUT --program CHECKOUT/target/debug/horizon-client --trust-unsigned\nThis executes the checkout's build code and an unsigned game with your rights. Trust both before continuing."), long_about = tr("Install a local unsigned developer build. This runs the checkout's build code through cargo run -p xtask -- package. Commit tracked changes and rebuild first. Build horizon-ctl, horizon-prepare and horizon-server beside the game, generate horizon-wasm-std.wasm beside it with cargo run --locked -p cargo-horizon-mod -- wasm-std PATH, and compile exporters into the checkout's exporters folder. Native builds use the saved local source commit, including unpublished commits. Select this base explicitly; automatic updates never replace it."))]
     DeveloperInstall(developer_builds::DeveloperInstall),
@@ -1233,6 +1244,16 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
         }
     }
     match command {
+        Cmd::MirrorCatalog { verify: None, .. } => {
+            print!("{}", horizon_launcher::mirror_catalog::status())
+        }
+        Cmd::MirrorCatalog {
+            verify: Some(file),
+            above,
+        } => print!(
+            "{}",
+            horizon_launcher::mirror_catalog::verify_staged(&file, above)?
+        ),
         Cmd::Completions { shell } => {
             clap_complete::generate(
                 shell,
@@ -2728,17 +2749,12 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
             let id = horizon::mod_id(&e)
                 .filter(|_| e.kind == Kind::Mod)
                 .ok_or_else(|| format!("{} isn't a mod: only mods turn on and off.", e.title))?;
-            if on {
-                if let Some(r) = horizon::index()
-                    .ok()
-                    .filter(|_| e.source == SourceId::Horizon)
-                    .and_then(|i| {
-                        i.revoked(&e.project, e.checksum.trim_start_matches("SHA-256:"))
-                            .cloned()
-                    })
-                {
-                    return Err(format!("{} was taken down: {}", e.title, r.reason));
-                }
+            if on && e.source == SourceId::Horizon {
+                horizon::may_turn_on(
+                    &e.title,
+                    &e.project,
+                    e.checksum.trim_start_matches("SHA-256:"),
+                )?;
             }
             horizon_launcher::browser::java::set_enabled(&home, id, on)?;
             println!("{} is {}.", e.title, if on { "on" } else { "off" });
