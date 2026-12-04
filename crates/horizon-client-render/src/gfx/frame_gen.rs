@@ -95,6 +95,101 @@ pub struct FrameGen {
     made: u32,
     shown_since: Instant,
     pub made_share: Option<f32>,
+    /// Whether made frames fit on the screen at this frame rate (`Worth`).
+    worth: Worth,
+    /// How long this frame's renderer waited on the present thread (for its frames and to
+    /// hand its pair over), and the last frame's.
+    blocked: Duration,
+    last_blocked: Duration,
+}
+
+/// Whether made frames are worth their cost: each real frame shows two, so a real frame
+/// has to last two of the display's refreshes. A faster one would have its made frame
+/// take the real one's refresh — with VSync the present thread then falls behind and the
+/// renderer waits on it, without it the made frame is replaced unseen — so real frames
+/// show on their own, with no made frame's GPU time and no half a frame's delay.
+///
+/// Decided every `WINDOW` from the mean real frame time. While made frames show, with
+/// VSync a real frame lasts at least two refreshes whatever it costs, so the renderer's own
+/// time (without its waits on the present thread) tells it; a GPU-bound frame waits there
+/// too and looks cheap, so when that turns made frames off wrongly the renderer's time is
+/// not trusted for a while, longer each time.
+#[derive(Clone, Copy, Debug)]
+struct Worth {
+    making: bool,
+    since: Option<Instant>,
+    frames: u32,
+    interval: Duration,
+    busy: Duration,
+    /// Made frames went off on the renderer's own time, not yet confirmed.
+    off_by_busy: bool,
+    distrust_until: Option<Instant>,
+    backoff: Duration,
+}
+
+impl Worth {
+    const WINDOW: Duration = Duration::from_millis(500);
+    const FIRST_BACKOFF: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        Self {
+            making: false,
+            since: None,
+            frames: 0,
+            interval: Duration::ZERO,
+            busy: Duration::ZERO,
+            off_by_busy: false,
+            distrust_until: None,
+            backoff: Self::FIRST_BACKOFF,
+        }
+    }
+
+    /// One real frame: its `interval` from the last, the renderer's `busy` part of it, and the
+    /// display's `refresh` period (`None`: unknown, made frames always). Returns `making`.
+    fn frame(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        busy: Duration,
+        refresh: Option<Duration>,
+    ) -> bool {
+        let Some(refresh) = refresh.filter(|r| !r.is_zero()) else {
+            self.making = true;
+            return true;
+        };
+        let since = *self.since.get_or_insert(now);
+        self.frames += 1;
+        self.interval += interval;
+        self.busy += busy;
+        if now - since < Self::WINDOW {
+            return self.making;
+        }
+        let interval = self.interval / self.frames;
+        let busy = self.busy / self.frames;
+        (self.since, self.frames) = (Some(now), 0);
+        (self.interval, self.busy) = (Duration::ZERO, Duration::ZERO);
+        let pair = refresh * 2;
+        if self.making {
+            let trusted = self.distrust_until.is_none_or(|until| now >= until);
+            if interval < pair.mul_f32(0.9) {
+                (self.making, self.off_by_busy) = (false, false);
+            } else if trusted && busy < pair.mul_f32(0.8) {
+                (self.making, self.off_by_busy) = (false, true);
+            }
+        } else if interval >= pair.mul_f32(0.95) {
+            self.making = true;
+            if self.off_by_busy {
+                // The renderer's time said fast, the real frames say slow: it was the GPU.
+                self.distrust_until = Some(now + self.backoff);
+                self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
+            }
+            self.off_by_busy = false;
+        } else if self.off_by_busy {
+            self.off_by_busy = false;
+            self.backoff = Self::FIRST_BACKOFF;
+        }
+        self.making
+    }
 }
 
 /// What runs on the GPU for one screen size.
@@ -118,9 +213,6 @@ struct Gpu {
 
 /// This frame's camera, for the interpolation.
 pub struct Camera {
-    /// The world's projection this frame (with TAA's jitter) and without the jitter.
-    pub jittered: Mat4,
-    pub view_proj: Mat4,
     pub depth: wgpu::TextureView,
     pub render_size: [u32; 2],
     pub jitter: [f32; 2],
@@ -152,6 +244,9 @@ impl FrameGen {
             made: 0,
             shown_since: Instant::now(),
             made_share: None,
+            worth: Worth::new(),
+            blocked: Duration::ZERO,
+            last_blocked: Duration::ZERO,
         }
     }
 
@@ -179,6 +274,8 @@ impl FrameGen {
         self.made_share = None;
         (self.real, self.made) = (0, 0);
         self.last = None;
+        self.worth = Worth::new();
+        (self.blocked, self.last_blocked) = (Duration::ZERO, Duration::ZERO);
         self.previous = None;
         self.hand.clear();
         if let Some(motion) = &mut self.motion {
@@ -240,6 +337,28 @@ impl FrameGen {
             .track(entities, spans, camera);
     }
 
+    /// Draw the motion of what moves on its own, at the world's render size (`size`),
+    /// for the passes that reproject through it: TAA and frame generation. The
+    /// texture, or `None` without tracked entities (`track_entities` did not run).
+    /// `jittered`: the world's projection this frame, `current`: the same without
+    /// the jitter, `previous`: last frame's from this frame's camera.
+    #[allow(clippy::too_many_arguments)]
+    pub fn object_motion(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        size: [u32; 2],
+        jittered: Mat4,
+        current: Mat4,
+        previous: Mat4,
+        depth: &wgpu::TextureView,
+    ) -> Option<wgpu::TextureView> {
+        let motion = self.motion.as_mut()?;
+        motion.prepare(device, queue, size, jittered, current, previous);
+        Some(motion.draw(device, encoder, depth))
+    }
+
     /// This frame's unjittered clip space to the last frame's, from their `view_proj`s
     /// (relative to `camera`); `None` on the first frame.
     pub fn camera_motion(&mut self, view_proj: Mat4, camera: DVec3) -> Option<Mat4> {
@@ -283,7 +402,10 @@ impl FrameGen {
         let pair = if presenter.failed() {
             None
         } else {
-            presenter.free.recv().ok().zip(presenter.free.recv().ok())
+            let waited = Instant::now();
+            let pair = presenter.free.recv().ok().zip(presenter.free.recv().ok());
+            self.blocked += waited.elapsed();
+            pair
         };
         if pair.is_none() {
             self.stop();
@@ -364,6 +486,8 @@ impl FrameGen {
     /// Draw the made frame's world onto `generated`. `peak`: on the float frame, the
     /// display's peak in paper whites (`OpticalFlow::dispatch`). Returns false when there is
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
+    /// `object_motion`: the motion of what moves on its own, drawn this frame
+    /// (`object_motion`).
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
@@ -373,23 +497,18 @@ impl FrameGen {
         generated: &wgpu::TextureView,
         camera: &Camera,
         peak: Option<f32>,
+        object_motion: &wgpu::TextureView,
     ) -> bool {
         let gpu = self.gpu.as_mut().expect("world() ran this frame");
+        // Real frames too fast for a made one each (`Worth`): none, and the next one made
+        // starts again, its history stale.
+        let refresh = self.presenter.as_ref().and_then(|p| p.refresh);
+        if refresh.is_some() && !self.worth.making && !generated_only() {
+            gpu.reset = true;
+            return false;
+        }
         let reset = gpu.reset || camera.reproject.is_none();
         let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
-        let motion = self
-            .motion
-            .as_mut()
-            .expect("track_entities() ran this frame");
-        motion.prepare(
-            device,
-            queue,
-            camera.render_size,
-            camera.jittered,
-            camera.view_proj,
-            reproject * camera.view_proj,
-        );
-        let object_motion = motion.draw(device, encoder, &camera.depth);
         gpu.flow
             .dispatch(device, queue, encoder, &gpu.world, peak, reset);
         gpu.interpolation.dispatch(
@@ -402,7 +521,7 @@ impl FrameGen {
                 render_size: camera.render_size,
                 jitter: camera.jitter,
                 reproject,
-                object_motion: &object_motion,
+                object_motion,
                 near: camera.near,
                 far: camera.far,
                 fov_y: camera.fov_y,
@@ -413,7 +532,7 @@ impl FrameGen {
         );
         gpu.reset = false;
         if debug() == Some("motion") {
-            let group = gpu.present.bind(device, &object_motion);
+            let group = gpu.present.bind(device, object_motion);
             gpu.present.finish_with(encoder, generated, &group, None);
             return true;
         }
@@ -438,10 +557,16 @@ impl FrameGen {
     /// made frame (when `made`) goes first.
     pub fn present(&mut self, real: wgpu::Texture, generated: wgpu::Texture, made: bool) {
         let now = Instant::now();
+        // This frame's waits on the present thread: for its frames, and the last frame's
+        // hand-over.
+        let blocked = std::mem::take(&mut self.blocked) + self.last_blocked;
         if let Some(last) = self.last {
             // A real frame's time, smoothed: the made frame shows for half of it.
             let dt = (now - last).min(Duration::from_millis(250));
             self.interval = self.interval.mul_f32(0.9) + dt.mul_f32(0.1);
+            let refresh = self.presenter.as_ref().and_then(|p| p.refresh);
+            self.worth
+                .frame(now, dt, dt.saturating_sub(blocked), refresh);
         }
         self.last = Some(now);
         self.real += 1;
@@ -475,7 +600,9 @@ impl FrameGen {
                 interval: self.interval,
             }
         };
+        let handed = Instant::now();
         let _ = send.send(pair);
+        self.last_blocked = handed.elapsed();
     }
 }
 
@@ -497,6 +624,7 @@ impl super::Renderer {
         camera: &Camera,
         overlay: &super::Overlay,
         (view_target, target, generated): (&wgpu::TextureView, &wgpu::Texture, &wgpu::Texture),
+        object_motion: &wgpu::TextureView,
     ) -> bool {
         let format = self.output.frame.format;
         let world = self.frame_gen.world(&self.device, &self.config, format);
@@ -565,9 +693,15 @@ impl super::Renderer {
             }
         };
         let (device, queue) = (&self.device, &self.queue);
-        let made = self
-            .frame_gen
-            .generate(device, queue, encoder, made_onto.0, camera, peak);
+        let made = self.frame_gen.generate(
+            device,
+            queue,
+            encoder,
+            made_onto.0,
+            camera,
+            peak,
+            object_motion,
+        );
         // With HDR output, a reset's world too under the debug view, which shows `generated`.
         if made || peak.is_some() && generated_only() {
             self.draw_overlay(encoder, frame, made_onto.0, made_onto.1, overlay);
@@ -659,6 +793,26 @@ struct Presenter {
     /// A frame was presented.
     shown: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
+    /// The display's refresh period when the thread started, `None` when unknown.
+    refresh: Option<Duration>,
+}
+
+/// The refresh period of the display `window` is on.
+fn refresh_period(window: &winit::window::Window) -> Option<Duration> {
+    let millihertz = window.current_monitor()?.refresh_rate_millihertz()?;
+    (millihertz > 0).then(|| Duration::from_secs_f64(1000.0 / f64::from(millihertz)))
+}
+
+/// Waits until `due`: sleeps to a millisecond before it (a sleep may oversleep by about
+/// that), then spins, so the made frame shows halfway between the real ones.
+fn wait_until(due: Instant) {
+    let early = Duration::from_millis(1);
+    if let Some(wait) = due.checked_duration_since(Instant::now() + early) {
+        thread::sleep(wait);
+    }
+    while Instant::now() < due {
+        std::hint::spin_loop();
+    }
 }
 
 impl Presenter {
@@ -681,6 +835,7 @@ impl Presenter {
         let failed_here = failed.clone();
         let shown = Arc::new(AtomicBool::new(false));
         let shown_here = shown.clone();
+        let refresh = refresh_period(&window);
         let thread = thread::Builder::new()
             .name("Frame generation present".into())
             .spawn(move || {
@@ -723,12 +878,7 @@ impl Presenter {
                         let shown = Instant::now();
                         show(&first);
                         let _ = give.send(first);
-                        // ponytail: sleep pacing; a spin for the last half millisecond
-                        // if it shows uneven on some systems.
-                        let due = shown + pair.interval / 2;
-                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                            thread::sleep(wait);
-                        }
+                        wait_until(shown + pair.interval / 2);
                     }
                     show(&pair.second);
                     let _ = give.send(pair.second);
@@ -745,6 +895,7 @@ impl Presenter {
             failed,
             shown,
             thread: Some(thread),
+            refresh,
         }
     }
 
@@ -811,5 +962,66 @@ mod tests {
         other.uv = [0.5, 0.5];
         fg.halfway_hand(&[other], turned, &mut out);
         assert_eq!(out[3].pos, [0.0; 3]);
+    }
+
+    /// Feeds `Worth` frames `interval` apart, the renderer busy for `busy` of each, on a
+    /// display refreshing every `refresh`, until it decides once; returns whether it makes
+    /// frames.
+    fn run(
+        worth: &mut Worth,
+        now: &mut Instant,
+        ms: (f32, f32),
+        refresh: Option<Duration>,
+    ) -> bool {
+        let (interval, busy) = (
+            Duration::from_secs_f32(ms.0 / 1000.0),
+            Duration::from_secs_f32(ms.1 / 1000.0),
+        );
+        loop {
+            *now += interval;
+            let making = worth.frame(*now, interval, busy, refresh);
+            if refresh.is_none() || worth.frames == 0 {
+                return making;
+            }
+        }
+    }
+
+    const HZ_144: Option<Duration> = Some(Duration::from_nanos(6_944_444));
+
+    #[test]
+    fn made_frames_only_when_two_fit_in_a_real_one() {
+        let mut now = Instant::now();
+        // 100 real frames a second on 144 Hz: 200 shown would not fit.
+        let mut worth = Worth::new();
+        assert!(!run(&mut worth, &mut now, (10.0, 10.0), HZ_144));
+        // 60 a second: 120 fit.
+        assert!(run(&mut worth, &mut now, (16.7, 16.7), HZ_144));
+        // Unknown refresh: always, as before.
+        let mut worth = Worth::new();
+        assert!(run(&mut worth, &mut now, (5.0, 5.0), None));
+    }
+
+    #[test]
+    fn vsync_pinned_frames_turn_off_by_the_renderers_time() {
+        let mut now = Instant::now();
+        let mut worth = Worth::new();
+        assert!(run(&mut worth, &mut now, (20.0, 20.0), HZ_144));
+        // The scene got cheap: with VSync real frames stay two refreshes apart, the renderer
+        // itself is busy 8 ms of them.
+        assert!(!run(&mut worth, &mut now, (13.9, 8.0), HZ_144));
+        assert!(!run(&mut worth, &mut now, (8.0, 8.0), HZ_144));
+    }
+
+    #[test]
+    fn a_gpu_bound_renderer_is_not_trusted_again_at_once() {
+        let mut now = Instant::now();
+        let mut worth = Worth::new();
+        assert!(run(&mut worth, &mut now, (20.0, 20.0), HZ_144));
+        // GPU-bound: the renderer waits on the present thread, looks cheap.
+        assert!(!run(&mut worth, &mut now, (20.0, 5.0), HZ_144));
+        // Without made frames real ones are still slow: back on, and its time distrusted.
+        assert!(run(&mut worth, &mut now, (18.0, 5.0), HZ_144));
+        assert!(run(&mut worth, &mut now, (20.0, 5.0), HZ_144));
+        assert!(run(&mut worth, &mut now, (20.0, 5.0), HZ_144));
     }
 }
