@@ -144,7 +144,13 @@ impl Fixture {
         let tag = tag(COMMIT);
         let base = self.scratch.path().join("base");
         publish(&base, &tag, &tag, &self.key, index.as_bytes(), &files);
-        index_in(&self.kept(), &self.base(), COMMIT, &self.keys())
+        index_in(
+            &self.kept(),
+            &self.base(),
+            COMMIT,
+            &self.keys(),
+            Provenance::Official,
+        )
     }
 }
 
@@ -175,11 +181,24 @@ fn a_signed_index_is_read_kept_and_used_offline() {
     assert!(fixture.kept().join(COMMIT).join(INDEX).is_file());
     // With nothing at the base any more, the kept index serves.
     fs::remove_dir_all(fixture.scratch.path().join("base")).unwrap();
-    let again = index_in(&fixture.kept(), &fixture.base(), COMMIT, &fixture.keys()).unwrap();
+    let again = index_in(
+        &fixture.kept(),
+        &fixture.base(),
+        COMMIT,
+        &fixture.keys(),
+        Provenance::Official,
+    )
+    .unwrap();
     assert_eq!(again.index, sdk.index);
     // A build id that is not one is refused before any path is made of it.
     assert!(matches!(
-        index_in(&fixture.kept(), &fixture.base(), "../x", &fixture.keys()),
+        index_in(
+            &fixture.kept(),
+            &fixture.base(),
+            "../x",
+            &fixture.keys(),
+            Provenance::Official
+        ),
         Err(Refusal::Refused { .. })
     ));
 }
@@ -189,7 +208,15 @@ fn an_index_is_refused_by_name_when_its_signature_or_contents_do_not_hold() {
     let fixture = Fixture::new();
     let base = fixture.scratch.path().join("base");
     let tag = tag(COMMIT);
-    let read = || index_in(&fixture.kept(), &fixture.base(), COMMIT, &fixture.keys());
+    let read = || {
+        index_in(
+            &fixture.kept(),
+            &fixture.base(),
+            COMMIT,
+            &fixture.keys(),
+            Provenance::Official,
+        )
+    };
     // No index at all: no SDK for that build.
     assert_eq!(
         read().unwrap_err(),
@@ -810,4 +837,245 @@ fn a_refusal_offers_the_way_on_its_text_promises() {
         );
     }
     assert_eq!(way(Refusal::Host), None);
+}
+
+/// A catalog release: its tag, a game build's commit, its files as `(name, bytes)`.
+type Listed<'a> = (&'a str, Option<&'a str>, &'a [(&'a str, &'a [u8])]);
+
+/// A catalog in use on this thread listing `releases`, for the SDK of a game build of ours.
+fn use_catalog(releases: &[Listed]) {
+    use_catalog_at(releases, "https://m.test");
+}
+
+/// [`use_catalog`], read from the base `from`.
+fn use_catalog_at(releases: &[Listed], from: &str) {
+    use crate::mirror_catalog::{Build as Made, Catalog, File, Loaded, Release, IN_TEST};
+    let releases = releases
+        .iter()
+        .map(|(tag, commit, files)| Release {
+            tag: tag.to_string(),
+            build: commit.map(|commit| Made {
+                title: "a build of ours".into(),
+                published_at: "2026-12-03T12:00:00Z".into(),
+                commit: commit.into(),
+                notes: String::new(),
+            }),
+            files: files
+                .iter()
+                .map(|(name, bytes)| File {
+                    name: name.to_string(),
+                    path: format!("objects/{}", sha256_hex(bytes)),
+                    size: bytes.len() as u64,
+                    sha256: sha256_hex(bytes),
+                })
+                .collect(),
+        })
+        .collect();
+    let catalog = Catalog {
+        seq: 1,
+        issued_at: "2026-12-03T12:00:00Z".into(),
+        bases: Vec::new(),
+        releases,
+        objects: Vec::new(),
+    };
+    IN_TEST.with(|c| *c.borrow_mut() = Some(std::sync::Arc::new(Loaded::new(catalog, from))));
+}
+
+fn no_catalog() {
+    crate::mirror_catalog::IN_TEST.with(|c| *c.borrow_mut() = None);
+}
+
+#[test]
+fn a_catalog_sdk_is_checked_by_its_listed_digest_and_a_newer_listing_replaces_the_kept_index() {
+    let fixture = Fixture::new();
+    let base = fixture.scratch.path().join("base");
+    let tag = tag(COMMIT);
+    fs::create_dir_all(base.join(&tag)).unwrap();
+    let first = index_of(&[], rust_toolchain::VERSION).to_json();
+    // The mirror holds the index alone: no checksums, no signature.
+    fs::write(base.join(&tag).join(INDEX), &first).unwrap();
+    let read = |provenance| {
+        index_in(
+            &fixture.kept(),
+            &fixture.base(),
+            COMMIT,
+            &fixture.keys(),
+            provenance,
+        )
+    };
+    let mirrored = fixture.kept().join(format!("{COMMIT}-mirror"));
+    let official = fixture.kept().join(COMMIT);
+    no_catalog();
+    // A game build of ours with no catalog listing its SDK: none, and no signature asked for.
+    assert!(matches!(
+        read(Provenance::Catalog),
+        Err(Refusal::Refused { .. })
+    ));
+    assert!(matches!(
+        read(Provenance::Official),
+        Err(Refusal::Unsigned { .. })
+    ));
+    // Listed by the catalog with its digest: taken for a build of ours without a release
+    // signature, and kept apart from an official build's.
+    use_catalog(&[(&tag, None, &[(INDEX, first.as_bytes())])]);
+    let sdk = read(Provenance::Catalog).unwrap();
+    assert_eq!(
+        (sdk.commit(), sdk.provenance),
+        (COMMIT, Provenance::Catalog)
+    );
+    assert_eq!(fs::read(mirrored.join(INDEX)).unwrap(), first.as_bytes());
+    // An official build of the same commit never takes the catalog's SDK, listed or kept.
+    assert!(matches!(
+        read(Provenance::Official),
+        Err(Refusal::Unsigned { .. })
+    ));
+    assert!(!official.join(INDEX).exists());
+    // Listed with other bytes than the mirror serves: refused, and the kept copy doesn't stand in
+    // for the listed one.
+    let other = first.replace("2026-11-13", "2026-11-14");
+    use_catalog(&[(&tag, None, &[(INDEX, other.as_bytes())])]);
+    assert!(matches!(
+        read(Provenance::Catalog),
+        Err(Refusal::Unsigned { .. })
+    ));
+    // The mirror serves the newer index the catalog lists now (another system's packages added):
+    // it replaces the kept one.
+    fs::write(base.join(&tag).join(INDEX), &other).unwrap();
+    let sdk = read(Provenance::Catalog).unwrap();
+    assert_eq!(sdk.index.build.date, "2026-11-14");
+    assert_eq!(fs::read(mirrored.join(INDEX)).unwrap(), other.as_bytes());
+    // The gate shuts (no catalog in use): the kept catalog SDK is used for nothing, neither for a
+    // build of ours nor for an official one.
+    no_catalog();
+    assert!(matches!(
+        read(Provenance::Catalog),
+        Err(Refusal::Refused { .. })
+    ));
+    assert!(matches!(
+        read(Provenance::Official),
+        Err(Refusal::Unsigned { .. })
+    ));
+    // Every cache the SDK fills is named apart by provenance.
+    assert_eq!(
+        Provenance::of("nightly-2026-12-03-8c40222-mirror.1"),
+        Provenance::Catalog
+    );
+    assert_eq!(
+        Provenance::of("nightly-2026-11-22-f1bb66f"),
+        Provenance::Official
+    );
+    assert_eq!(Provenance::Official.keyed(COMMIT), COMMIT);
+    assert_eq!(
+        unit(
+            &Provenance::Catalog.keyed(COMMIT),
+            "x86_64-unknown-linux-gnu",
+            Side::Client
+        ),
+        format!("{COMMIT}-mirror-x86_64-unknown-linux-gnu")
+    );
+}
+
+#[test]
+fn a_catalog_build_names_its_commit_by_its_listed_index_and_commit() {
+    let fixture = Fixture::new();
+    let base = fixture.scratch.path().join("base");
+    let version = "nightly-2026-12-03-0123456-mirror.1";
+    fs::create_dir_all(base.join(version)).unwrap();
+    let index = index_of(&[], rust_toolchain::VERSION).to_json();
+    fs::write(base.join(version).join(INDEX), &index).unwrap();
+    let kept = fixture.scratch.path().join("versions");
+    let read = || build_of_in(&kept, version, &fixture.base(), &fixture.keys());
+    // Not listed: no release signature, refused.
+    no_catalog();
+    assert!(read().is_err());
+    // Listed under another commit than its index names: refused, and nothing kept.
+    let other = "f".repeat(40);
+    use_catalog(&[(version, Some(&other), &[(INDEX, index.as_bytes())])]);
+    let refused = read().unwrap_err().to_string();
+    assert!(refused.contains("its index names build"), "{refused}");
+    assert!(!kept.join(version).exists());
+    // Listed with another digest for its index: refused.
+    use_catalog(&[(version, Some(COMMIT), &[(INDEX, b"another index")])]);
+    assert!(matches!(read(), Err(Refusal::Unsigned { .. })));
+    // Listed as it is: its commit, kept.
+    use_catalog(&[(version, Some(COMMIT), &[(INDEX, index.as_bytes())])]);
+    assert_eq!(read().unwrap(), COMMIT);
+    assert_eq!(fs::read_to_string(kept.join(version)).unwrap(), COMMIT);
+    // No catalog in use (the gate shut): its kept commit names nothing.
+    no_catalog();
+    assert!(read().is_err());
+}
+
+/// A local server answering every request with `status` and `body`, counting the requests.
+fn serve(
+    status: &'static str,
+    body: &'static [u8],
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.read(&mut [0; 4096]);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }
+    });
+    (url, asked)
+}
+
+/// An SDK file the release base doesn't have (GitHub hides it: 404 over HTTP) and the catalog in
+/// use lists, served by the catalog's own base over HTTP: a build of ours reads it from there; an
+/// official build never does, and never asks the catalog's base.
+#[test]
+fn an_official_sdk_file_is_never_read_from_the_catalog() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (github, _) = serve("404 Not Found", b"");
+    let (mirror, asked) = serve("200 OK", SLICE);
+    let tag = tag(COMMIT);
+    let name = runtime();
+    use_catalog_at(&[(&tag, None, &[(&name, SLICE)])], &mirror);
+    let base = Base::Url(github);
+    assert!(base
+        .open(&tag, &name, Provenance::Official)
+        .unwrap()
+        .is_none());
+    assert_eq!(asked.load(SeqCst), 0);
+    let mut read = Vec::new();
+    base.open(&tag, &name, Provenance::Catalog)
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut read)
+        .unwrap();
+    assert_eq!(read, SLICE);
+    assert_eq!(asked.load(SeqCst), 1);
+    no_catalog();
+}
+
+/// A kept surface of the size the index lists but other bytes (a catalog's earlier listing gave the
+/// same size) isn't used: it is read again and checked against the index.
+#[test]
+fn a_kept_surface_with_other_bytes_is_read_again() {
+    let fixture = Fixture::new();
+    let surface_of = |hash: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": mod_surface::SCHEMA, "hash": hash, "functions": [],
+        }))
+        .unwrap()
+    };
+    let (listed, earlier) = (surface_of("s"), surface_of("t"));
+    assert_eq!(listed.len(), earlier.len());
+    let sdk = fixture.sdk(&[("surface.json", &listed)]).unwrap();
+    let base = fixture.scratch.path().join("base").join(tag(COMMIT));
+    fs::write(base.join("surface.json"), &listed).unwrap();
+    fs::write(sdk.dir.join("surface.json"), &earlier).unwrap();
+    surface(&sdk, &fixture.base()).unwrap();
+    assert_eq!(fs::read(sdk.dir.join("surface.json")).unwrap(), listed);
 }
