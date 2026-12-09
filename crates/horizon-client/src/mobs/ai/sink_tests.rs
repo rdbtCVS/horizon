@@ -7,7 +7,8 @@
 //! surface: the frog holds its depth (`Frog.travelInWater` has no gravity) and
 //! the others sink, and the piglins and hoglins drown there (the frog and the
 //! zoglin are in `#minecraft:can_breathe_under_water`, through
-//! `#minecraft:undead` for the zoglin).
+//! `#minecraft:undead` for the zoglin). The same absence keeps them under lava:
+//! `FloatGoal.canUse` counts lava, so a floater bobs there instead of sinking.
 use crate::mobs::{Mob, Species, goals::Cx};
 use horizon_core::geometry::Vec3;
 use std::sync::Arc;
@@ -20,6 +21,76 @@ const SINKERS: [(&str, Species); 5] = [
     ("minecraft:hoglin", Species::Hoglin),
     ("minecraft:zoglin", Species::Zoglin),
 ];
+
+/// `FloatGoal.canUse` counts lava as well as deep water, and a floater's
+/// `Mob.jumpInLiquid` is 0.04 a tick. A hoglin has no `FloatGoal`, so nothing
+/// lifts it in the lava of a hoglin farm: it sinks the whole way to the
+/// campfire, burning, instead of bobbing at the surface and dying there
+/// (arismoko/horizon#18493). The old `FloatGoal` held it at the top with
+/// `jumping` true, so its drop burned in the lava.
+#[test]
+fn a_hoglin_sinks_through_lava_instead_of_bobbing_at_the_surface() {
+    let ran = crate::mobs::world::with_built_test_world(
+        &[],
+        |world, registry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let lava = registry.default_state("minecraft:lava").unwrap();
+            let campfire = registry.default_state("minecraft:campfire").unwrap();
+            for x in 0..=6 {
+                for z in 0..=8 {
+                    world.set(x, 59, z, stone).unwrap();
+                    // A 3 x 5 farm pit: two lava blocks over campfires, with
+                    // stone walls so the hoglin cannot walk out.
+                    let in_pit = (2..=4).contains(&x) && (2..=6).contains(&z);
+                    if in_pit {
+                        world.set(x, 60, z, campfire).unwrap();
+                        for y in 61..=62 {
+                            world.set(x, y, z, lava).unwrap();
+                        }
+                    } else {
+                        for y in 60..=62 {
+                            world.set(x, y, z, stone).unwrap();
+                        }
+                    }
+                }
+            }
+        },
+        |w, types| {
+            let kind = Arc::new(types.types["minecraft:hoglin"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(3.5, 62.4, 4.5), 0.0);
+            let mut events = Vec::new();
+            m.update_fluids(w, &mut events);
+            assert!(m.fluids.in_lava, "spawned in the lava");
+            let start = m.position.y;
+            let health = m.health;
+            let mut test_level = crate::health::TestLevel::new(0);
+            for _ in 0..80 {
+                m.tick(w, &mut test_level.level(), &mut events);
+            }
+            // The whole point: without a `FloatGoal` nothing adds the 0.04
+            // that would keep it at the surface. It reaches the campfire.
+            assert!(
+                m.position.y < start - 1.0,
+                "bobbed at the surface: from {start} to {}",
+                m.position.y
+            );
+            assert!(m.on_ground, "reached the campfire");
+            // Lava ignites it and hurts it 4 every ten ticks, so it dies on
+            // fire; a drop made there still cooks on the campfire.
+            assert!(m.fire_ticks > 0, "the lava ignited it");
+            assert!(m.health < health, "the lava hurt it");
+            assert!(!m.ai.goals.has("Float"), "vanilla registers no FloatGoal");
+            assert!(
+                !m.ai.nav.can_float,
+                "without a FloatGoal the navigation cannot float"
+            );
+        },
+    );
+    let _ = ran;
+}
 
 /// A `FloatGoal` sets the navigation floating and jumps 0.04 a tick in water,
 /// which is what surfaces a mob. Vanilla gives these five none, so forty ticks
