@@ -1,3 +1,4 @@
+// game-module-visibility: pub(crate)
 //! Splitscreen (in parts; arismoko/horizon#3541): more players on this computer in P1's world, each its own `Game`
 //! in this process that joins P1's server thread through memory. Every player renders offscreen
 //! on one device and the window's compositor copies their frames into their views (halves for
@@ -598,6 +599,25 @@ impl<'a> Split<'a> {
     }
 }
 
+/// Splitscreen's `Split` is the app of a game with players: registered with the engine's app
+/// hook (`loading_screen::app_hook`) at startup.
+impl<'a> super::loading_screen::app_hook::GameApp<'a> for Split<'a> {
+    fn game(&mut self) -> &mut Game<'a> {
+        &mut self.host
+    }
+    fn into_game(self: Box<Self>) -> Game<'a> {
+        self.host
+    }
+}
+
+fn app<'a>(game: Game<'a>) -> Box<dyn super::loading_screen::app_hook::GameApp<'a> + 'a> {
+    Box::new(Split::new(game))
+}
+
+pub(crate) fn register() {
+    super::loading_screen::app_hook::register(app);
+}
+
 impl ApplicationHandler for Split<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.host.resumed(event_loop);
@@ -836,14 +856,14 @@ impl ApplicationHandler for Split<'_> {
             &mut self.host.pad,
             self.p1_pad.owner,
             self.host.settings.controller.impulse_triggers,
-            false,
         );
+        self.pads.play_light(&mut self.host.pad, self.p1_pad.owner);
         for g in &mut self.guests {
             // A guest's game has no output path of its own: the router drives its pad's four
-            // motors, with that player's own Impulse Triggers setting.
+            // motors and lightbar, with that player's own Impulse Triggers setting.
             let impulse = g.game.settings.controller.impulse_triggers;
-            self.pads
-                .play_rumbles(&mut g.game.pad, g.pad, impulse, true);
+            self.pads.play_rumbles(&mut g.game.pad, g.pad, impulse);
+            self.pads.play_light(&mut g.game.pad, g.pad);
         }
         self.turn(0);
         let rendered = Instant::now();
