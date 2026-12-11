@@ -14,6 +14,8 @@ use std::{
 use crate::mouse::SmoothDouble;
 
 pub const FILE: &str = "horizon-controller.txt";
+/// The widest dead zone a stick takes, from the file and from its slider alike.
+pub const DEADZONE_MAX: f32 = 0.9;
 
 /// A button by its position on the pad (gilrs' and SDL's layout): `South`
 /// is Xbox A, PlayStation ✕, Nintendo B.
@@ -628,13 +630,27 @@ impl TextKeyboard {
 
 /// Whether A on a text field asks Steam for its keyboard
 /// (`steam://open/keyboard`) instead of opening Horizon's: chosen, or `Auto`
-/// on a Steam Deck (Steam sets `SteamDeck=1` for the games it starts).
+/// on a Steam Deck (Steam sets `SteamDeck=1` for the games it starts). Only
+/// when Steam started the game: otherwise nothing may answer the link, and
+/// the player would get no keyboard at all.
 pub fn steam_keyboard(choice: TextKeyboard) -> bool {
-    match choice {
-        TextKeyboard::Steam => true,
-        TextKeyboard::Horizon => false,
-        TextKeyboard::Auto => std::env::var("SteamDeck").is_ok_and(|v| v == "1"),
-    }
+    steam_keyboard_in(choice, |name| std::env::var(name).ok())
+}
+
+/// [`steam_keyboard`] with the environment given.
+fn steam_keyboard_in(choice: TextKeyboard, var: impl Fn(&str) -> Option<String>) -> bool {
+    // Steam sets these for the games it starts, a non-Steam shortcut's too. A heuristic: a
+    // game started some other way can inherit them, so `pad_steam_keyboard_answer` still falls
+    // back to Horizon's keyboard when the link fails.
+    let under_steam = ["SteamGameId", "SteamAppId"]
+        .iter()
+        .any(|name| var(name).is_some_and(|v| !v.is_empty()));
+    under_steam
+        && match choice {
+            TextKeyboard::Steam => true,
+            TextKeyboard::Horizon => false,
+            TextKeyboard::Auto => var("SteamDeck").is_some_and(|v| v == "1"),
+        }
 }
 
 /// The controller settings (`horizon-controller.txt`).
@@ -744,9 +760,11 @@ fn bool_text(v: bool) -> &'static str {
     if v { "true" } else { "false" }
 }
 impl PadSettings {
-    /// A pad of `family` goes by its letters: only a Nintendo pad has letters to go by.
+    /// A pad of `family` goes by its letters: a pad detected as Nintendo, or any pad while the
+    /// player chose Nintendo glyphs (a third-party Switch-layout pad is seldom detected as one).
     pub fn by_letter(&self, family: GlyphStyle) -> bool {
-        self.nintendo_letters && family == GlyphStyle::Nintendo
+        self.nintendo_letters
+            && (family == GlyphStyle::Nintendo || self.glyphs == GlyphStyle::Nintendo)
     }
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
@@ -790,8 +808,8 @@ impl PadSettings {
                 "lookSensitivity" => s.look_sensitivity = unit(s.look_sensitivity),
                 "invertX" => s.invert_x = flag(s.invert_x),
                 "invertY" => s.invert_y = flag(s.invert_y),
-                "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(0.9),
-                "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(0.9),
+                "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(DEADZONE_MAX),
+                "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(DEADZONE_MAX),
                 "triggerThreshold" => {
                     s.trigger_threshold = unit(s.trigger_threshold).clamp(0.1, 0.9)
                 }
@@ -1634,6 +1652,7 @@ impl From<crate::input_source::Feedback> for Rumble {
     fn from(event: crate::input_source::Feedback) -> Self {
         use crate::input_source::Feedback;
         match event {
+            Feedback::Hurt(amount) => Rumble::Hurt(amount),
             Feedback::BlockBroken => Rumble::BlockBroken,
             Feedback::Explosion { distance, radius } => Rumble::Explosion { distance, radius },
             Feedback::Totem => Rumble::Totem,
@@ -1695,22 +1714,22 @@ impl Rumble {
             Rumble::Hurt(amount) if amount > 0.0 => Some(Pulse {
                 // A hit is felt everywhere the pad can buzz: both handles and both trigger
                 // motors together. The handles lead, so the trigger motors can't mask them.
-                strong: (0.7 + 0.03 * amount).min(0.9),
-                weak: (0.6 + 0.03 * amount).min(0.8),
+                strong: 1.0,
+                weak: 1.0,
                 triggers: [0.65, 0.65],
-                millis: (200.0 + 20.0 * amount).min(450.0) as u32,
+                millis: (350.0 + 20.0 * amount).min(600.0) as u32,
             }),
             Rumble::Hurt(_) => None,
             // Attack is the right trigger by default, but both thumbs are on the pad: the broken
-            // block buzzes all four motors. The grips use the level and length a hit's first step
-            // proved felt (0.7 / 0.6 for 120 ms): 35% for 100 ms sat below what the grip motors
-            // answer, so only the triggers buzzed. The triggers stay at 35%, where they are light
-            // and answer at once. One fixed level, so every block feels the same.
+            // block buzzes all four motors. A wired Xbox pad proved that 120 ms can end while its
+            // grips are still spinning up, making identical writes feel random. Hold one fixed,
+            // moderate level for 250 ms so every motor reaches a perceptible speed and every block
+            // feels the same.
             Rumble::BlockBroken => Some(Pulse {
-                strong: 0.6,
-                weak: 0.6,
-                triggers: [0.35, 0.35],
-                millis: 120,
+                strong: 0.7,
+                weak: 0.65,
+                triggers: [0.45, 0.45],
+                millis: 250,
             }),
             Rumble::Explosion { distance, radius } => {
                 // Felt up to four times the blast radius, fading with distance.
@@ -2289,6 +2308,38 @@ bind_key.hotbar.2:north
     }
 
     #[test]
+    fn steams_keyboard_only_when_steam_started_the_game() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let steam = env(&[("SteamGameId", "123")]);
+        let deck = env(&[("SteamAppId", "123"), ("SteamDeck", "1")]);
+        let outside = env(&[]);
+        assert!(steam_keyboard_in(TextKeyboard::Steam, steam));
+        assert!(!steam_keyboard_in(TextKeyboard::Auto, steam));
+        assert!(steam_keyboard_in(TextKeyboard::Auto, deck));
+        assert!(!steam_keyboard_in(TextKeyboard::Horizon, deck));
+        // Chosen outside Steam, nothing would answer: Horizon's keyboard opens instead.
+        assert!(!steam_keyboard_in(TextKeyboard::Steam, outside));
+    }
+
+    #[test]
+    fn letters_follow_a_nintendo_pad_or_the_nintendo_glyphs_chosen() {
+        let s = |text: &str| PadSettings::parse(text);
+        // A Switch-layout pad detected as an Xbox one goes by letters once Nintendo glyphs are chosen.
+        assert!(s("glyphs:nintendo\nnintendoLetters:true\n").by_letter(GlyphStyle::Xbox));
+        // A real Nintendo pad does on any glyphs, as before.
+        assert!(s("glyphs:xbox\nnintendoLetters:true\n").by_letter(GlyphStyle::Nintendo));
+        // Neither the glyphs nor a Nintendo pad alone turn letters on.
+        assert!(!s("glyphs:nintendo\nnintendoLetters:false\n").by_letter(GlyphStyle::Xbox));
+        assert!(!s("glyphs:auto\nnintendoLetters:true\n").by_letter(GlyphStyle::Xbox));
+    }
+
+    #[test]
     fn a_stick_holds_the_keys_of_its_nearest_heading() {
         // Forward, backward, left, right, by the heading counted from forward toward left.
         let headings = [
@@ -2616,7 +2667,6 @@ bind_key.hotbar.2:north
             PadSettings::parse(&s.serialize()).keyboard,
             TextKeyboard::Horizon
         );
-        assert!(steam_keyboard(TextKeyboard::Steam) && !steam_keyboard(TextKeyboard::Horizon));
     }
 
     #[test]
@@ -2811,8 +2861,9 @@ bind_key.hotbar.2:north
     fn rumble_pulses() {
         let small = Rumble::Hurt(1.0).pulse().unwrap();
         let big = Rumble::Hurt(10.0).pulse().unwrap();
-        assert!(big.strong > small.strong && big.millis > small.millis);
-        assert!(Rumble::Hurt(100.0).pulse().unwrap().strong <= 0.9);
+        assert_eq!([small.strong, small.weak], [1.0, 1.0]);
+        assert!(big.millis > small.millis);
+        assert_eq!(Rumble::Hurt(100.0).pulse().unwrap().strong, 1.0);
         assert_eq!(Rumble::Hurt(0.0).pulse(), None);
         let near = Rumble::Explosion {
             distance: 2.0,
@@ -2836,10 +2887,10 @@ bind_key.hotbar.2:north
             None
         );
         let broken = Rumble::BlockBroken.pulse().unwrap();
-        // One fixed level: the grips at a level a hit is felt at, the triggers at 35%.
+        // One fixed level, long enough for the grips to spin up.
         assert_eq!(
             (broken.strong, broken.weak, broken.triggers, broken.millis),
-            (0.6, 0.6, [0.35, 0.35], 120)
+            (0.7, 0.65, [0.45, 0.45], 250)
         );
         // Shapes open at the pulse's strength and fade; nothing for what isn't felt.
         for rumble in [
@@ -2922,7 +2973,7 @@ bind_key.hotbar.2:north
     fn the_trigger_motors_buzz_where_the_action_is() {
         // The broken block is felt in each grip and in each trigger.
         let broken = Rumble::BlockBroken.pulse().unwrap();
-        assert_eq!(broken.triggers, [0.35, 0.35]);
+        assert_eq!(broken.triggers, [0.45, 0.45]);
         assert!(broken.strong > 0.0 && broken.weak > 0.0);
         // A blast and a totem are felt in both.
         let blast = Rumble::Explosion {
