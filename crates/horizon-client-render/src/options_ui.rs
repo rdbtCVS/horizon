@@ -183,9 +183,8 @@ impl Opt {
     pub(crate) fn available(self) -> bool {
         !matches!(
             self,
-            // Stored, but there are no blocked players or signed chat yet.
-            Opt::HideMatchedNames
-                | Opt::OnlySecureChat
+            // Stored, but signed chat is not enforced yet.
+            Opt::OnlySecureChat
                 // Saved, but no Horizon system reads them yet: no Realms, no
                 // friends list, no directional audio.
                 | Opt::RealmsNotifications
@@ -344,6 +343,9 @@ impl Opt {
             Opt::PadAdaptiveTriggers => "horizon.options.adaptive_triggers",
             Opt::PadLightbar => "horizon.options.lightbar",
             Opt::PadLookSensitivity => "horizon.options.look_sensitivity",
+            Opt::PadMotionSensitivity => "horizon.options.motion_sensitivity",
+            Opt::PadMotionMode => "horizon.options.motion_mode",
+            Opt::PadTouchpadSensitivity => "horizon.options.touchpad_sensitivity",
             Opt::PadPointerSpeed => "horizon.options.pointer_speed",
             Opt::PadScrollSpeed => "horizon.options.scroll_speed",
             Opt::PadRepeatDelay => "horizon.options.repeat_delay",
@@ -438,6 +440,8 @@ impl Opt {
             Opt::ChatHeightUnfocused => Kind::Slider(s.chat_height_unfocused),
             Opt::ChatLineSpacing => Kind::Slider(s.chat_line_spacing),
             Opt::PadLookSensitivity => Kind::Slider(s.controller.look_sensitivity),
+            Opt::PadMotionSensitivity => unit(s.controller.motion_sensitivity, 0.25, 3.0),
+            Opt::PadTouchpadSensitivity => unit(s.controller.touchpad_sensitivity, 0.25, 3.0),
             // A strength is already 0..1: the slider's position is the value.
             Opt::PadVibrationStrength => Kind::Slider(s.controller.vibration_strength),
             Opt::PadImpulseStrength => Kind::Slider(s.controller.impulse_strength),
@@ -445,8 +449,8 @@ impl Opt {
             Opt::PadScrollSpeed => unit(s.controller.scroll_speed, 1.0, 36.0),
             Opt::PadRepeatDelay => unit(s.controller.repeat_delay, 0.1, 1.0),
             Opt::PadRepeatInterval => unit(s.controller.repeat_interval, 0.03, 0.3),
-            Opt::PadMoveDeadzone => unit(s.controller.move_deadzone, 0.0, 0.5),
-            Opt::PadLookDeadzone => unit(s.controller.look_deadzone, 0.0, 0.5),
+            Opt::PadMoveDeadzone => unit(s.controller.move_deadzone, 0.0, gamepad::DEADZONE_MAX),
+            Opt::PadLookDeadzone => unit(s.controller.look_deadzone, 0.0, gamepad::DEADZONE_MAX),
             Opt::PadTriggerThreshold => unit(s.controller.trigger_threshold, 0.1, 0.9),
             Opt::SprintWindow => unit(s.sprint_window as f32, 0.0, 10.0),
             Opt::Page(page, row) => pages::slider_kind(page, row),
@@ -518,7 +522,7 @@ impl Opt {
             Opt::ChunkFade => Some(40),
             Opt::MenuBlur => Some(10),
             Opt::NotificationDisplayTime => Some(95),
-            Opt::PadMoveDeadzone | Opt::PadLookDeadzone => Some(50),
+            Opt::PadMoveDeadzone | Opt::PadLookDeadzone => Some(90),
             Opt::PadTriggerThreshold => Some(80),
             // 5% a step, so "100%" is one of them.
             Opt::PadVibrationStrength | Opt::PadImpulseStrength => Some(20),
@@ -727,6 +731,8 @@ impl Opt {
                 ),
             ),
             Opt::PadLookSensitivity => percent(c, 2.0 * s.controller.look_sensitivity),
+            Opt::PadMotionSensitivity => percent(c, s.controller.motion_sensitivity),
+            Opt::PadTouchpadSensitivity => percent(c, s.controller.touchpad_sensitivity),
             Opt::PadPointerSpeed => percent(c, s.controller.pointer_speed),
             Opt::PadScrollSpeed => percent(c, s.controller.scroll_speed / 12.0),
             Opt::PadRepeatDelay | Opt::PadRepeatInterval => generic(
@@ -922,6 +928,13 @@ impl Opt {
             Opt::ForceUnicode => on_off(s.force_unicode),
             Opt::JapaneseGlyphs => on_off(s.japanese_glyphs),
             Opt::PadEnabled => on_off(s.controller.enabled),
+            Opt::PadMotionMode => tr(match s.controller.motion_mode {
+                gamepad::MotionMode::Aiming => "horizon.options.motion_mode.aiming",
+                gamepad::MotionMode::Always => "horizon.options.motion_mode.always",
+                gamepad::MotionMode::Hold => "horizon.options.motion_mode.hold",
+                gamepad::MotionMode::HoldOff => "horizon.options.motion_mode.hold_off",
+                gamepad::MotionMode::Toggle => "horizon.options.motion_mode.toggle",
+            }),
             Opt::PadVibration => on_off(s.controller.vibration),
             Opt::PadPlayInBackground => on_off(s.controller.play_in_background),
             Opt::PadAdaptiveTriggers => on_off(s.controller.adaptive_triggers),
@@ -1040,12 +1053,18 @@ impl Opt {
             Opt::ChatHeightUnfocused => s.chat_height_unfocused = v,
             Opt::ChatLineSpacing => s.chat_line_spacing = v,
             Opt::PadLookSensitivity => s.controller.look_sensitivity = v,
+            Opt::PadMotionSensitivity => {
+                s.controller.motion_sensitivity = step(25.0, 300.0) / 100.0
+            }
+            Opt::PadTouchpadSensitivity => {
+                s.controller.touchpad_sensitivity = step(25.0, 300.0) / 100.0
+            }
             Opt::PadPointerSpeed => s.controller.pointer_speed = step(25.0, 300.0) / 100.0,
             Opt::PadScrollSpeed => s.controller.scroll_speed = step(1.0, 36.0),
             Opt::PadRepeatDelay => s.controller.repeat_delay = step(100.0, 1000.0) / 1000.0,
             Opt::PadRepeatInterval => s.controller.repeat_interval = step(30.0, 300.0) / 1000.0,
-            Opt::PadMoveDeadzone => s.controller.move_deadzone = step(0.0, 50.0) / 100.0,
-            Opt::PadLookDeadzone => s.controller.look_deadzone = step(0.0, 50.0) / 100.0,
+            Opt::PadMoveDeadzone => s.controller.move_deadzone = step(0.0, 90.0) / 100.0,
+            Opt::PadLookDeadzone => s.controller.look_deadzone = step(0.0, 90.0) / 100.0,
             Opt::PadTriggerThreshold => s.controller.trigger_threshold = step(10.0, 90.0) / 100.0,
             Opt::PadVibrationStrength => s.controller.vibration_strength = step(0.0, 20.0) / 20.0,
             Opt::PadImpulseStrength => s.controller.impulse_strength = step(0.0, 20.0) / 20.0,
@@ -1264,6 +1283,14 @@ impl Opt {
             Opt::ForceUnicode => s.force_unicode = !s.force_unicode,
             Opt::JapaneseGlyphs => s.japanese_glyphs = !s.japanese_glyphs,
             Opt::PadEnabled => s.controller.enabled = !s.controller.enabled,
+            Opt::PadMotionMode => {
+                let all = gamepad::MotionMode::ALL;
+                let i = all
+                    .iter()
+                    .position(|mode| *mode == s.controller.motion_mode)
+                    .unwrap_or(0) as u8;
+                s.controller.motion_mode = all[usize::from(next(i, all.len() as u8))];
+            }
             Opt::PadVibration => s.controller.vibration = !s.controller.vibration,
             Opt::PadPlayInBackground => {
                 s.controller.play_in_background = !s.controller.play_in_background
@@ -1876,6 +1903,9 @@ pub struct OptionsUi {
     data_pack_stamp: (Vec<(String, Option<std::time::SystemTime>)>, Instant),
     /// A reload failure, dismissed before returning to the current page.
     pub resource_error: Option<String>,
+    /// The title over `resource_error`, when it is not `resourcePack.load_fail`
+    /// (a pack drop's alert, `pack_drop::show_drop_outcome`).
+    resource_error_title: Option<Text>,
     /// When the pack screen's search box took the focus (its cursor blink).
     pack_focus: Instant,
     /// The selection carried over from a pack screen made again over a changed pack list
@@ -1989,6 +2019,7 @@ impl Default for OptionsUi {
             additional_data_pack_infos: Vec::new(),
             data_pack_stamp: (Vec::new(), Instant::now()),
             resource_error: None,
+            resource_error_title: None,
             pack_focus: Instant::now(),
             pack_reselected: false,
             in_world: false,
@@ -3216,6 +3247,7 @@ impl OptionsUi {
                 && ui::hovered((x, y), size.0 / 2.0 - 100.0, size.1 - 28.0, 200.0, 20.0)
             {
                 self.resource_error = None;
+                self.resource_error_title = None;
                 return vec![Event::ButtonClick];
             }
             return Vec::new();
@@ -3361,7 +3393,19 @@ impl OptionsUi {
                 self.pack_focus = Instant::now();
             }
             match action {
-                crate::pack_screen::Action::Import(paths) => events.push(Event::ImportPacks(paths)),
+                crate::pack_screen::Action::Import(paths) => match self.data_pack_dir.clone() {
+                    // The Data Packs screen copies into its own folder; its watcher
+                    // lists what arrived.
+                    Some(dir) => {
+                        let outcome = crate::packs::import_dropped(
+                            &paths,
+                            &dir,
+                            &crate::packs::DirectoryValidator::game(),
+                        );
+                        self.show_drop_outcome(&outcome);
+                    }
+                    None => events.push(Event::ImportPacks(paths)),
+                },
                 crate::pack_screen::Action::OpenFolder => events.push(match &self.data_pack_dir {
                     Some(dir) => Event::OpenDataPackFolder(dir.clone()),
                     None => Event::OpenPackFolder,
@@ -3523,11 +3567,11 @@ impl OptionsUi {
                         }
                         Act::Key(name) => self.selected_key = Some(*name),
                         Act::ResetKey(name) => {
-                            s.keys.set(name, KeyBinds::default_of(name));
+                            s.bind_key(name, KeyBinds::default_of(name));
                             events.push(Event::Changed);
                         }
                         Act::ResetKeys => {
-                            s.keys.reset_all();
+                            s.reset_bindings();
                             s.mods.keys.clear();
                             events.push(Event::Changed);
                         }
@@ -4144,7 +4188,7 @@ impl OptionsUi {
             return vec![Event::Changed];
         }
         if !s.extras.set_key(name, value.clone()) {
-            s.keys.set(name, &value);
+            s.bind_key(name, &value);
         }
         vec![Event::Changed]
     }
@@ -4216,6 +4260,7 @@ impl OptionsUi {
         if self.resource_error.is_some() {
             if matches!(key, K::Escape | K::Enter | K::NumpadEnter) {
                 self.resource_error = None;
+                self.resource_error_title = None;
             }
             return Vec::new();
         }
@@ -4575,11 +4620,11 @@ impl OptionsUi {
                         }
                         Act::Key(name) => self.selected_key = Some(name),
                         Act::ResetKey(name) => {
-                            s.keys.set(name, KeyBinds::default_of(name));
+                            s.bind_key(name, KeyBinds::default_of(name));
                             events.push(Event::Changed);
                         }
                         Act::ResetKeys => {
-                            s.keys.reset_all();
+                            s.reset_bindings();
                             s.mods.keys.clear();
                             events.push(Event::Changed);
                         }
@@ -5166,13 +5211,13 @@ mod tests {
             Opt::ImprovedTransparency,
             Opt::ChatDelay,
             Opt::SaveChatDrafts,
+            Opt::HideMatchedNames,
             Opt::MusicToast,
             Opt::CtrlClickEmulatesRightClick,
         ] {
             assert!(opt.available(), "{opt:?} is read and must be clickable");
         }
         for opt in [
-            Opt::HideMatchedNames,
             Opt::OnlySecureChat,
             Opt::RealmsNotifications,
             Opt::InGameNotification,
@@ -6711,10 +6756,10 @@ mod tests {
         );
         assert!(s.extras.sort);
         assert_eq!(
-            press(&mut ui, &mut s, crate::extras::Item::Pregen),
+            press(&mut ui, &mut s, crate::extras::Item::ChatAnimation),
             vec![Event::ButtonClick, Event::Changed]
         );
-        assert!(s.extras.pregen);
+        assert!(s.extras.chat_animation);
         assert_eq!(
             press(&mut ui, &mut s, crate::extras::Item::SortKey),
             vec![Event::ButtonClick]

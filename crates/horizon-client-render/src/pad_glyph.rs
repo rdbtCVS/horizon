@@ -8,8 +8,9 @@ use crate::hud::{HudAtlas, HudBatch, rgba};
 use crate::pad_cursor;
 
 /// The art's height as drawn, in GUI pixels. Its texture is twice that, so it maps pixel for pixel
-/// at GUI scale 2 and to whole pixels at 4.
-const DRAWN_HEIGHT: f32 = 16.0;
+/// at GUI scale 2 and to whole pixels at 4; at scale 1 the atlas packs a copy already filtered to
+/// the size it shows there (`HudAtlas::at_scale_one`), which [`draw_tinted`] prefers.
+pub const DRAWN_HEIGHT: f32 = 16.0;
 /// The clear edge the art has all round.
 const MARGIN: f32 = 2.0;
 /// How tall a glyph shows, art or key: the text line and 2 above and below it.
@@ -77,6 +78,7 @@ static ART: &[Art] = art![
     PlayStation DPadDown "psx_down",
     PlayStation DPadLeft "psx_left",
     PlayStation DPadRight "psx_right",
+    PlayStation Touchpad "psx_touchpad",
     Nintendo South "nx_b",
     Nintendo East "nx_a",
     Nintendo West "nx_y",
@@ -247,6 +249,15 @@ impl Glyph {
         let (family, button) = self.glyphs.on_pad(self.part);
         printed(button, family)
     }
+    /// [`Self::label`] as a player reads it: the buttons printed with a word (View, Menu, Create,
+    /// Options) in the player's language. `label` stays the English one for `pad status`.
+    pub fn text(self) -> std::borrow::Cow<'static, str> {
+        let label = self.label();
+        match printed_word_key(label) {
+            Some(key) => crate::lang::get_or(key, label).into(),
+            None => label.into(),
+        }
+    }
     /// The colour (RGB) of the button that plays the part.
     pub fn color(self) -> [u8; 3] {
         let (family, button) = self.glyphs.on_pad(self.part);
@@ -260,16 +271,27 @@ fn printed(button: Button, style: GlyphStyle) -> &'static str {
     match style {
         GlyphStyle::PlayStation => [
             "×", "○", "□", "△", "L1", "R1", "L2", "R2", "Create", "Options", "L3", "R3", "↑", "↓",
-            "←", "→",
+            "←", "→", "TP",
         ][i],
         GlyphStyle::Nintendo => [
             "B", "A", "Y", "X", "L", "R", "ZL", "ZR", "−", "+", "LS", "RS", "↑", "↓", "←", "→",
+            "TP",
         ][i],
         GlyphStyle::Xbox | GlyphStyle::Auto => [
             "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "↑", "↓", "←",
-            "→",
+            "→", "TP",
         ][i],
     }
+}
+/// The translation key of a button printed with a word, not a letter or a symbol.
+fn printed_word_key(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "View" => "horizon.pad.button.view",
+        "Menu" => "horizon.pad.button.menu",
+        "Create" => "horizon.pad.button.create",
+        "Options" => "horizon.pad.button.options",
+        _ => return None,
+    })
 }
 /// The glyph's colour (RGB): face buttons in their family's colours,
 /// the rest white.
@@ -334,7 +356,7 @@ pub fn width(atlas: &HudAtlas, glyph: Glyph) -> f32 {
     let (family, button) = glyph.glyphs.on_pad(glyph.part);
     match art(atlas, glyph).and_then(|_| source()?.width(family, button)) {
         Some(width) => width,
-        None => key_label_width(atlas, glyph.label()),
+        None => key_label_width(atlas, &glyph.text()),
     }
 }
 
@@ -360,17 +382,24 @@ pub fn draw_tinted(
 ) {
     let [left, top, wide, tall] = rect;
     if let Some(name) = art(atlas, glyph) {
-        batch.sprite_scaled(
-            atlas,
-            name,
-            left - MARGIN,
-            top - MARGIN,
-            wide + 2.0 * MARGIN,
-            tall + 2.0 * MARGIN,
-            tint,
-        );
+        let x = left - MARGIN;
+        let y = top - MARGIN;
+        let w = wide + 2.0 * MARGIN;
+        let h = tall + 2.0 * MARGIN;
+        let small = atlas.sprites.get(name).copied().and_then(|full| {
+            let (_, texels) = full.texels((atlas.width, atlas.height));
+            if h * batch.scale < texels as f32 {
+                atlas.at_scale_one.get(name).copied()
+            } else {
+                None
+            }
+        });
+        match small {
+            Some(small) => batch.rect_uv(x, y, w, h, small, tint),
+            None => batch.sprite_scaled(atlas, name, x, y, w, h, tint),
+        }
     } else {
-        draw_key_label(batch, atlas, glyph.label(), rect, glyph.color(), tint);
+        draw_key_label(batch, atlas, &glyph.text(), rect, glyph.color(), tint);
     }
 }
 
@@ -542,6 +571,9 @@ mod tests {
             (GlyphStyle::Nintendo, "nx_"),
         ] {
             for button in Button::ALL {
+                if button == Button::Touchpad {
+                    continue;
+                }
                 let name = file(button, style).unwrap_or_else(|| panic!("{button:?}"));
                 assert!(name.starts_with(prefix), "{name}");
             }
