@@ -102,7 +102,7 @@ Apache-2.0; both licenses are in that folder
 ## naga
 
 `third_party/naga` is [naga](https://github.com/gfx-rs/wgpu) 30.0.1 by the gfx-rs developers, with
-fixes to its GLSL frontend that shader packs need, each applied in the commit that needed it. It is licensed under MIT or Apache-2.0; both licenses
+fixes to its GLSL frontend and dead override branch pruning in its pipeline-constants pass, each applied in the commit that needed it. It is licensed under MIT or Apache-2.0; both licenses
 are in that folder (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 The GLSL frontend also resets the common type for each comma-separated declarator so one
@@ -162,6 +162,16 @@ x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264
 `crates/horizon-theme/fonts/PixelifySans-*.ttf` is [Pixelify Sans](https://github.com/eifetx/Pixelify-Sans)
 by The Pixelify Sans Project Authors, licensed under the SIL Open Font License 1.1
 (`crates/horizon-theme/fonts/OFL-PixelifySans.txt`).
+
+## GreatDocBrown controller glyphs
+
+`crates/horizon-client/assets/horizon/textures/gui/controller/{xb,psx,nx}_*.png` adapt
+[GreatDocBrown's Gamepad UI / Controller Prompts Pack](https://greatdocbrown.itch.io/gamepad-ui),
+released by its author under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). Atreus171 directed and
+curated the Horizon variants, including the platform-specific D-pads, shared stick-click glyphs,
+sizing and placement. The controller and platform names identify layouts only; their owners do
+not endorse Horizon. See `CREDITS-GreatDocBrown.txt` beside the textures.
 
 ## Pixelarticons
 
